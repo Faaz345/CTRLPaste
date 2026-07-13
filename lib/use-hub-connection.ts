@@ -248,8 +248,16 @@ export function useHubConnection() {
 
       // Duplicate byte range (e.g. re-sent after a reconnect): already applied, ignore.
       if (offset < state.nextOffset) return;
-      // Out-of-order/gap: drop for now. The sender's ack-based resume keeps this rare.
-      if (offset > state.nextOffset) return;
+      // Out-of-order/gap: bytes were lost (e.g. this receiver was briefly
+      // disconnected while the sender kept going). The sender's ack-based
+      // resume keeps this rare, but silently dropping it would otherwise
+      // freeze the transfer forever while leaking the buffered parts and
+      // hasher state. Fail cleanly and release that state instead.
+      if (offset > state.nextOffset) {
+        receiveStateRef.current.delete(transferId);
+        updateTransfer(transferId, { status: "failed", error: "Connection was interrupted during the transfer. Ask the sender to retry." });
+        return;
+      }
 
       state.parts.push(payload);
       state.hasher.update(payload);
@@ -294,6 +302,10 @@ export function useHubConnection() {
     socketRef.current = socket;
 
     socket.addEventListener("open", () => {
+      // Guards against a superseded socket (e.g. one openSocket() call racing
+      // another) firing "open" after a newer socket has already taken over --
+      // otherwise a stale "hello" could re-register a dead connection.
+      if (socketRef.current !== socket) return;
       socket.send(
         JSON.stringify({
           type: "hello",
@@ -306,6 +318,11 @@ export function useHubConnection() {
     });
 
     socket.addEventListener("message", event => {
+      // Ignore events from a socket that openSocket() has already superseded
+      // (its "close"/"message" handlers can still fire asynchronously after
+      // socketRef.current has moved on) -- otherwise a stale event can
+      // duplicate reconnect scheduling or apply updates from a dead connection.
+      if (socketRef.current !== socket) return;
       if (event.data instanceof ArrayBuffer) {
         const { header, payload } = decodeChunkFrame(event.data);
         handleIncomingChunk(header, payload);
@@ -327,35 +344,49 @@ export function useHubConnection() {
           setHub(message.hub as { code: string; expiresAt: string });
           setDevices(message.devices as HubDevice[]);
           const history = (message.transfers as Array<Record<string, unknown>>) ?? [];
-          const historyMap = new Map<string, TransferRecord>();
-          history.forEach((item, index) => {
-            const id = item.id as string;
-            const isOwn = item.fromDeviceId === deviceIdRef.current;
-            const byteSize = (item.byteSize as number | null) ?? null;
-            historyMap.set(id, {
-              id,
-              kind: (item.kind as string) ?? "file",
-              fileName: (item.fileName as string | null) ?? null,
-              mimeType: (item.mimeType as string | null) ?? null,
-              byteSize,
-              thumbnailDataUrl: (item.thumbnailDataUrl as string | null) ?? null,
-              fullDataUrl: null,
-              status: item.status === "delivered" ? "complete" : item.status === "failed" ? "failed" : "complete",
-              progress: 100,
-              bytesTransferred: byteSize ?? 0,
-              speedBps: 0,
-              etaSeconds: null,
-              direction: isOwn ? "outgoing" : "incoming",
-              fromDeviceId: (item.fromDeviceId as string | null) ?? null,
-              error: null,
-              duplicate: false,
-              historical: true,
-              createdAt: Date.now() - (history.length - index) * 1000,
-              checksum: null,
-              verified: false,
+          // Merge DB history into (never replace) the live transfer map. On a
+          // fresh connect the map is empty, so this behaves identically to
+          // before. On a *reconnect* mid-transfer, replacing the map outright
+          // would discard this session's live in-progress records (sender or
+          // receiver) -- their ids aren't necessarily "delivered" yet in the
+          // DB, and stomping them with a stale/incomplete DB row would freeze
+          // or mislabel a transfer that is actually still running.
+          setTransferMap(current => {
+            const next = new Map(current);
+            history.forEach((item, index) => {
+              const id = item.id as string;
+              if (next.has(id)) return; // Already tracked live this session -- keep it as-is.
+              const isOwn = item.fromDeviceId === deviceIdRef.current;
+              const byteSize = (item.byteSize as number | null) ?? null;
+              // Anything not explicitly "delivered" was abandoned by a session
+              // that's no longer around to finish it (this client never saw it
+              // live) -- report it as failed rather than falsely "complete".
+              const status: TransferStatus = item.status === "delivered" ? "complete" : "failed";
+              next.set(id, {
+                id,
+                kind: (item.kind as string) ?? "file",
+                fileName: (item.fileName as string | null) ?? null,
+                mimeType: (item.mimeType as string | null) ?? null,
+                byteSize,
+                thumbnailDataUrl: (item.thumbnailDataUrl as string | null) ?? null,
+                fullDataUrl: null,
+                status,
+                progress: status === "complete" ? 100 : 0,
+                bytesTransferred: status === "complete" ? byteSize ?? 0 : 0,
+                speedBps: 0,
+                etaSeconds: null,
+                direction: isOwn ? "outgoing" : "incoming",
+                fromDeviceId: (item.fromDeviceId as string | null) ?? null,
+                error: status === "failed" ? "Transfer was not completed." : null,
+                duplicate: false,
+                historical: true,
+                createdAt: Date.now() - (history.length - index) * 1000,
+                checksum: null,
+                verified: false,
+              });
             });
+            return next;
           });
-          setTransferMap(historyMap);
           setStatus("connected");
           setError(null);
           return;
@@ -483,6 +514,7 @@ export function useHubConnection() {
     });
 
     socket.addEventListener("close", () => {
+      if (socketRef.current !== socket) return;
       connectedRef.current = false;
       if (manualCloseRef.current) {
         setStatus("idle");
@@ -502,6 +534,7 @@ export function useHubConnection() {
     });
 
     socket.addEventListener("error", () => {
+      if (socketRef.current !== socket) return;
       setError("Couldn't reach the realtime server.");
     });
   }, [clearReconnectTimer, ensureIncomingRecord, handleIncomingChunk, removeTransfer, tryFinalizeIncoming, updateTransfer]);
@@ -587,13 +620,17 @@ export function useHubConnection() {
         // eslint-disable-next-line no-await-in-loop
         const buffer = await slice.arrayBuffer();
         const bytes = new Uint8Array(buffer);
-        hasher.update(bytes);
         const isLast = end >= total;
 
         // eslint-disable-next-line no-await-in-loop
         await waitForDrain(socket);
-        if (socket.readyState !== WebSocket.OPEN) continue; // Dropped mid-wait; loop will re-wait for connectivity.
+        if (socket.readyState !== WebSocket.OPEN) continue; // Dropped mid-wait; loop will re-wait for connectivity, re-reading this same range.
 
+        // Only commit these bytes to the running checksum once the send is
+        // actually going out -- hashing before this point would double-count
+        // the range if the drain wait above found the socket closed and this
+        // iteration had to retry the same offset.
+        hasher.update(bytes);
         socket.send(encodeChunkFrame({ type: "chunk", transferId, offset, length: bytes.byteLength, isLast }, bytes));
         offset = end;
         sentAny = true;
@@ -627,7 +664,12 @@ export function useHubConnection() {
         throw new Error(`That file is larger than the ${Math.round(MAX_TRANSFER_BYTES / (1024 * 1024 * 1024))}GB limit.`);
       }
       const socket = socketRef.current;
-      if (!socket || socket.readyState !== WebSocket.OPEN) {
+      // A freshly-opened socket can be readyState OPEN before the "hello" ->
+      // "welcome" hub-join handshake finishes server-side (that round trip
+      // awaits a couple of DB calls). Sending "transfer-start" in that window
+      // would be rejected server-side with no transferId attached, leaving
+      // this card stuck forever. Require the handshake to be complete too.
+      if (!socket || socket.readyState !== WebSocket.OPEN || !connectedRef.current) {
         throw new Error("Not connected to a hub yet.");
       }
       const signature = fileSignature(file);
@@ -711,6 +753,12 @@ export function useHubConnection() {
           checksum,
           verified: true,
         });
+        // Retry is only ever offered for "failed" transfers, so once a send
+        // completes there's no further use for holding onto the File (which,
+        // for large files, is otherwise pinned in memory for the rest of the
+        // session) or its ack-tracking entry.
+        fileCacheRef.current.delete(transferId);
+        ackedBytesRef.current.delete(transferId);
         return transferId;
       } catch (err) {
         const cancelled = cancelledRef.current.has(transferId);
