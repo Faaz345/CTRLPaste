@@ -17,6 +17,8 @@ import {
   ImagePlus,
   Loader2,
   Music,
+  Pause,
+  Play,
   RotateCcw,
   ShieldCheck,
   Trash2,
@@ -27,6 +29,7 @@ import {
 import { WorldButton } from "@/components/ctrlpaste/world-button";
 import type { HubDevice, TransferRecord } from "@/lib/use-hub-connection";
 import { copyImageToClipboard, formatBytes, triggerDownload } from "@/lib/image";
+import { formatEta, formatSpeed } from "@/lib/transfer-protocol";
 import type { FileKind } from "@/lib/file-kind";
 import { cn } from "@/lib/utils";
 
@@ -60,6 +63,13 @@ function StatusPill({ transfer }: { transfer: TransferRecord }) {
       </span>
     );
   }
+  if (transfer.status === "paused") {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full bg-[#FEF3C7] px-2 py-0.5 text-[10px] font-semibold text-[#B45309]">
+        <Pause className="size-3" />Paused {transfer.progress}%
+      </span>
+    );
+  }
   const label = transfer.status === "uploading" ? "Preparing" : transfer.status === "sending" ? "Sending" : "Receiving";
   return (
     <span className="inline-flex items-center gap-1 rounded-full bg-[#EDE9FF] px-2 py-0.5 text-[10px] font-semibold text-[#5B3DE0]">
@@ -74,6 +84,8 @@ function TransferRow({
   ownDeviceId,
   onRetry,
   onCancel,
+  onPause,
+  onResume,
   onDelete,
   onCopy,
   copyState,
@@ -82,6 +94,8 @@ function TransferRow({
   ownDeviceId: string;
   onRetry: (id: string) => void;
   onCancel: (id: string) => void;
+  onPause: (id: string) => void;
+  onResume: (id: string) => void;
   onDelete: (id: string) => void;
   onCopy: (transfer: TransferRecord) => void;
   copyState: "idle" | "copied" | "error";
@@ -91,7 +105,9 @@ function TransferRow({
   const isOwn = transfer.fromDeviceId === ownDeviceId;
   const canDownload = Boolean(transfer.fullDataUrl ?? transfer.thumbnailDataUrl);
   const canCopy = isImage && canDownload;
+  const isActive = transfer.status === "uploading" || transfer.status === "sending" || transfer.status === "receiving" || transfer.status === "paused";
   const isInProgress = transfer.status === "uploading" || transfer.status === "sending" || transfer.status === "receiving";
+  const canPauseResume = transfer.direction === "outgoing" && (transfer.status === "sending" || transfer.status === "paused");
   const KindIcon = KIND_ICON[(transfer.kind as FileKind) in KIND_ICON ? (transfer.kind as FileKind) : "file"];
   return (
     <div className="rounded-2xl border border-white/70 bg-white/55 p-3">
@@ -119,16 +135,38 @@ function TransferRow({
               </span>
             )}
           </p>
-          {(transfer.status === "uploading" || transfer.status === "sending" || transfer.status === "receiving") && (
-            <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-white/70">
-              <div className="h-full rounded-full bg-[#7C5CFF] transition-[width] duration-200" style={{ width: `${transfer.progress}%` }} />
+          {isActive && (
+            <div className="mt-2">
+              <div className="h-1.5 overflow-hidden rounded-full bg-white/70">
+                <div className="h-full rounded-full bg-[#7C5CFF] transition-[width] duration-200" style={{ width: `${transfer.progress}%` }} />
+              </div>
+              <p className="mt-1 flex items-center gap-1.5 text-[9px] text-[#9992BE]">
+                <span>{formatBytes(transfer.bytesTransferred)}{transfer.byteSize ? ` / ${formatBytes(transfer.byteSize)}` : ""}</span>
+                {isInProgress && transfer.speedBps > 0 && <span>· {formatSpeed(transfer.speedBps)}</span>}
+                {isInProgress && transfer.etaSeconds != null && <span>· {formatEta(transfer.etaSeconds)}</span>}
+              </p>
             </div>
           )}
           {transfer.status === "failed" && transfer.error && <p className="mt-1 text-[10px] text-[#B91C1C]">{transfer.error}</p>}
         </div>
       </div>
       <div className="mt-2 flex items-center justify-end gap-1 border-t border-white/60 pt-2">
+        {canPauseResume && transfer.status === "paused" && (
+          <button type="button" onClick={() => onResume(transfer.id)} className="focus-ring flex h-8 items-center gap-1 rounded-lg px-2 text-[11px] font-medium text-[#5B3DE0] hover:bg-white/70">
+            <Play className="size-3.5" />Resume
+          </button>
+        )}
+        {canPauseResume && transfer.status === "sending" && (
+          <button type="button" onClick={() => onPause(transfer.id)} className="focus-ring flex h-8 items-center gap-1 rounded-lg px-2 text-[11px] font-medium text-[#5B3DE0] hover:bg-white/70">
+            <Pause className="size-3.5" />Pause
+          </button>
+        )}
         {isInProgress && transfer.direction === "outgoing" && (
+          <button type="button" onClick={() => onCancel(transfer.id)} className="focus-ring flex h-8 items-center gap-1 rounded-lg px-2 text-[11px] font-medium text-[#B91C1C] hover:bg-white/70">
+            <XCircle className="size-3.5" />Cancel
+          </button>
+        )}
+        {transfer.status === "paused" && transfer.direction === "outgoing" && (
           <button type="button" onClick={() => onCancel(transfer.id)} className="focus-ring flex h-8 items-center gap-1 rounded-lg px-2 text-[11px] font-medium text-[#B91C1C] hover:bg-white/70">
             <XCircle className="size-3.5" />Cancel
           </button>
@@ -167,6 +205,8 @@ export function HubPanel({
   onSendFiles,
   onRetry,
   onCancel,
+  onPause,
+  onResume,
   onDelete,
 }: {
   open: boolean;
@@ -179,6 +219,8 @@ export function HubPanel({
   onSendFiles: (files: File[]) => void;
   onRetry: (id: string) => void;
   onCancel: (id: string) => void;
+  onPause: (id: string) => void;
+  onResume: (id: string) => void;
   onDelete: (id: string) => void;
 }) {
   const [tab, setTab] = useState<Tab>("share");
@@ -296,6 +338,8 @@ export function HubPanel({
                 ownDeviceId={ownDeviceId}
                 onRetry={onRetry}
                 onCancel={onCancel}
+                onPause={onPause}
+                onResume={onResume}
                 onDelete={onDelete}
                 onCopy={handleCopy}
                 copyState={copyStateId?.id === transfer.id ? copyStateId.state : "idle"}

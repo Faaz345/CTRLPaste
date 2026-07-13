@@ -1,15 +1,31 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { MAX_TRANSFER_BYTES, base64ToArrayBuffer, chunkBase64, fileSignature, generateThumbnail, readFileForTransfer, sha256Hex } from "@/lib/image";
+import { generateThumbnail, fileSignature } from "@/lib/image";
 import { detectFileKind } from "@/lib/file-kind";
+import { Sha256Stream } from "@/lib/sha256-stream";
+import {
+  DEFAULT_CHUNK_BYTES,
+  MAX_TRANSFER_BYTES,
+  SpeedTracker,
+  decodeChunkFrame,
+  encodeChunkFrame,
+  estimateEtaSeconds,
+  type ChunkHeader,
+} from "@/lib/transfer-protocol";
 
 /** Files send concurrently, but capped so one huge batch doesn't flood the socket. */
 const MAX_CONCURRENT_TRANSFERS = 3;
 
+/** How many receiver bytes must accumulate before we send another ack -- keeps the
+ * control channel quiet on big files while still giving the sender a resume point. */
+const ACK_INTERVAL_BYTES = 2 * 1024 * 1024;
+
+export { MAX_TRANSFER_BYTES };
+
 export type HubDevice = { id: string; label: string; role: "host" | "guest"; connected: boolean };
 
-export type TransferStatus = "uploading" | "sending" | "receiving" | "complete" | "failed";
+export type TransferStatus = "uploading" | "sending" | "receiving" | "paused" | "complete" | "failed";
 
 export type TransferRecord = {
   id: string;
@@ -21,6 +37,9 @@ export type TransferRecord = {
   fullDataUrl: string | null;
   status: TransferStatus;
   progress: number;
+  bytesTransferred: number;
+  speedBps: number;
+  etaSeconds: number | null;
   direction: "outgoing" | "incoming";
   fromDeviceId: string | null;
   error: string | null;
@@ -41,6 +60,9 @@ const EMPTY_INCOMING = (id: string, fromDeviceId: string | null): TransferRecord
   fullDataUrl: null,
   status: "receiving",
   progress: 0,
+  bytesTransferred: 0,
+  speedBps: 0,
+  etaSeconds: null,
   direction: "incoming",
   fromDeviceId,
   error: null,
@@ -56,13 +78,27 @@ export type ConnectionStatus = "idle" | "connecting" | "connected" | "reconnecti
 const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 10000];
 const BUFFERED_AMOUNT_LIMIT = 2 * 1024 * 1024; // Backpressure guard for chunk sends.
 
+type ReceiveState = {
+  nextOffset: number;
+  parts: Uint8Array[];
+  hasher: Sha256Stream;
+  speedTracker: SpeedTracker;
+  lastAckSent: number;
+  finalChecksum: string | null;
+  completeMeta: { checksum: string | null; byteSize: number } | null;
+};
+
 function sortedTransfers(map: Map<string, TransferRecord>): TransferRecord[] {
   return Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt);
 }
 
+function sleep(ms: number) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
 async function waitForDrain(socket: WebSocket) {
   while (socket.bufferedAmount > BUFFERED_AMOUNT_LIMIT) {
-    await new Promise(resolve => setTimeout(resolve, 30));
+    await sleep(30);
   }
 }
 
@@ -74,6 +110,8 @@ export function useHubConnection() {
   const [error, setError] = useState<string | null>(null);
 
   const socketRef = useRef<WebSocket | null>(null);
+  const connectedRef = useRef(false);
+  const reconnectEpochRef = useRef(0);
   const deviceIdRef = useRef<string>("");
   if (!deviceIdRef.current && typeof window !== "undefined") {
     deviceIdRef.current = window.crypto.randomUUID();
@@ -87,9 +125,12 @@ export function useHubConnection() {
   const reconnectTimerRef = useRef<number | null>(null);
 
   const fileCacheRef = useRef<Map<string, File>>(new Map());
-  const chunkBufferRef = useRef<Map<string, string[]>>(new Map());
+  const receiveStateRef = useRef<Map<string, ReceiveState>>(new Map());
+  const ackedBytesRef = useRef<Map<string, number>>(new Map());
   const sentSignaturesRef = useRef<Set<string>>(new Set());
   const cancelledRef = useRef<Set<string>>(new Set());
+  const pausedRef = useRef<Set<string>>(new Set());
+  const objectUrlsRef = useRef<Map<string, string>>(new Map());
 
   const updateTransfer = useCallback((id: string, patch: Partial<TransferRecord> | ((current: TransferRecord) => Partial<TransferRecord>)) => {
     setTransferMap(current => {
@@ -110,16 +151,29 @@ export function useHubConnection() {
     });
   }, []);
 
-  const removeTransfer = useCallback((id: string) => {
-    setTransferMap(current => {
-      if (!current.has(id)) return current;
-      const next = new Map(current);
-      next.delete(id);
-      return next;
-    });
-    fileCacheRef.current.delete(id);
-    chunkBufferRef.current.delete(id);
+  const revokeObjectUrl = useCallback((id: string) => {
+    const url = objectUrlsRef.current.get(id);
+    if (url) {
+      URL.revokeObjectURL(url);
+      objectUrlsRef.current.delete(id);
+    }
   }, []);
+
+  const removeTransfer = useCallback(
+    (id: string) => {
+      setTransferMap(current => {
+        if (!current.has(id)) return current;
+        const next = new Map(current);
+        next.delete(id);
+        return next;
+      });
+      fileCacheRef.current.delete(id);
+      receiveStateRef.current.delete(id);
+      ackedBytesRef.current.delete(id);
+      revokeObjectUrl(id);
+    },
+    [revokeObjectUrl],
+  );
 
   /**
    * Guarantees a transfer record exists before applying chunk/complete
@@ -139,37 +193,88 @@ export function useHubConnection() {
     });
   }, []);
 
-  /**
-   * Verifies the fully-reassembled bytes against the sender's declared size
-   * and SHA-256 checksum before marking a received transfer complete. This
-   * is the automated sender/receiver validation step -- the file only shows
-   * as "complete" once it is confirmed byte-for-byte identical.
-   */
-  const verifyIncomingTransfer = useCallback(
-    (transferId: string, base64: string) => {
-      (async () => {
-        try {
-          const arrayBuffer = base64ToArrayBuffer(base64);
-          const checksum = await sha256Hex(arrayBuffer);
-          updateTransfer(transferId, current => {
-            const sizeMatches = current.byteSize == null || arrayBuffer.byteLength === current.byteSize;
-            const checksumMatches = !current.checksum || checksum === current.checksum;
-            if (!sizeMatches || !checksumMatches) {
-              return { status: "failed", progress: 100, error: "The received file failed integrity verification. Ask the sender to try again." };
-            }
-            return {
-              status: "complete",
-              progress: 100,
-              fullDataUrl: `data:${current.mimeType ?? "application/octet-stream"};base64,${base64}`,
-              verified: true,
-            };
-          });
-        } catch {
-          updateTransfer(transferId, { status: "failed", error: "Couldn't verify the received file." });
+  /** Finalizes an incoming transfer once both the last byte range and the
+   * sender's declared checksum/size are in hand (whichever arrives last
+   * triggers this, mirroring ensureIncomingRecord's ordering safety). */
+  const tryFinalizeIncoming = useCallback(
+    (transferId: string) => {
+      const state = receiveStateRef.current.get(transferId);
+      if (!state || state.finalChecksum == null || !state.completeMeta) return;
+      const { checksum: declaredChecksum, byteSize: declaredByteSize } = state.completeMeta;
+      const totalBytes = state.parts.reduce((sum, part) => sum + part.byteLength, 0);
+      updateTransfer(transferId, current => {
+        const sizeMatches = declaredByteSize == null || totalBytes === declaredByteSize;
+        const checksumMatches = !declaredChecksum || declaredChecksum === state.finalChecksum;
+        if (!sizeMatches || !checksumMatches) {
+          return { status: "failed", progress: 100, error: "The received file failed integrity verification. Ask the sender to try again." };
         }
-      })();
+        const blob = new Blob(state.parts as BlobPart[], { type: current.mimeType || "application/octet-stream" });
+        const objectUrl = URL.createObjectURL(blob);
+        objectUrlsRef.current.set(transferId, objectUrl);
+        return {
+          status: "complete",
+          progress: 100,
+          bytesTransferred: totalBytes,
+          speedBps: 0,
+          etaSeconds: null,
+          fullDataUrl: objectUrl,
+          checksum: state.finalChecksum,
+          verified: true,
+        };
+      });
+      receiveStateRef.current.delete(transferId);
     },
     [updateTransfer],
+  );
+
+  const handleIncomingChunk = useCallback(
+    (header: ChunkHeader, payload: Uint8Array) => {
+      const { transferId, offset, length, isLast } = header;
+      ensureIncomingRecord(transferId, null);
+
+      let state = receiveStateRef.current.get(transferId);
+      if (!state) {
+        state = {
+          nextOffset: 0,
+          parts: [],
+          hasher: new Sha256Stream(),
+          speedTracker: new SpeedTracker(0),
+          lastAckSent: 0,
+          finalChecksum: null,
+          completeMeta: null,
+        };
+        receiveStateRef.current.set(transferId, state);
+      }
+
+      // Duplicate byte range (e.g. re-sent after a reconnect): already applied, ignore.
+      if (offset < state.nextOffset) return;
+      // Out-of-order/gap: drop for now. The sender's ack-based resume keeps this rare.
+      if (offset > state.nextOffset) return;
+
+      state.parts.push(payload);
+      state.hasher.update(payload);
+      state.nextOffset += length;
+
+      const socket = socketRef.current;
+      if (socket && socket.readyState === WebSocket.OPEN && (state.nextOffset - state.lastAckSent >= ACK_INTERVAL_BYTES || isLast)) {
+        socket.send(JSON.stringify({ type: "transfer-ack", transferId, receivedBytes: state.nextOffset }));
+        state.lastAckSent = state.nextOffset;
+      }
+
+      updateTransfer(transferId, current => {
+        const byteSize = current.byteSize ?? null;
+        const progress = byteSize && byteSize > 0 ? Math.min(100, Math.round((state!.nextOffset / byteSize) * 100)) : isLast ? 100 : current.progress;
+        const { speedBps } = state!.speedTracker.sample(state!.nextOffset);
+        const etaSeconds = byteSize ? estimateEtaSeconds(byteSize - state!.nextOffset, speedBps) : null;
+        return { status: "receiving", progress, bytesTransferred: state!.nextOffset, speedBps, etaSeconds };
+      });
+
+      if (isLast) {
+        state.finalChecksum = state.hasher.digestHex();
+        tryFinalizeIncoming(transferId);
+      }
+    },
+    [ensureIncomingRecord, tryFinalizeIncoming, updateTransfer],
   );
 
   const clearReconnectTimer = useCallback(() => {
@@ -185,6 +290,7 @@ export function useHubConnection() {
 
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     const socket = new WebSocket(`${protocol}//${window.location.host}/ws`);
+    socket.binaryType = "arraybuffer";
     socketRef.current = socket;
 
     socket.addEventListener("open", () => {
@@ -200,6 +306,12 @@ export function useHubConnection() {
     });
 
     socket.addEventListener("message", event => {
+      if (event.data instanceof ArrayBuffer) {
+        const { header, payload } = decodeChunkFrame(event.data);
+        handleIncomingChunk(header, payload);
+        return;
+      }
+
       let message: Record<string, unknown>;
       try {
         message = JSON.parse(event.data);
@@ -210,6 +322,8 @@ export function useHubConnection() {
       switch (message.type) {
         case "welcome": {
           reconnectAttemptRef.current = 0;
+          connectedRef.current = true;
+          reconnectEpochRef.current += 1;
           setHub(message.hub as { code: string; expiresAt: string });
           setDevices(message.devices as HubDevice[]);
           const history = (message.transfers as Array<Record<string, unknown>>) ?? [];
@@ -217,16 +331,20 @@ export function useHubConnection() {
           history.forEach((item, index) => {
             const id = item.id as string;
             const isOwn = item.fromDeviceId === deviceIdRef.current;
+            const byteSize = (item.byteSize as number | null) ?? null;
             historyMap.set(id, {
               id,
               kind: (item.kind as string) ?? "file",
               fileName: (item.fileName as string | null) ?? null,
               mimeType: (item.mimeType as string | null) ?? null,
-              byteSize: (item.byteSize as number | null) ?? null,
+              byteSize,
               thumbnailDataUrl: (item.thumbnailDataUrl as string | null) ?? null,
               fullDataUrl: null,
               status: item.status === "delivered" ? "complete" : item.status === "failed" ? "failed" : "complete",
               progress: 100,
+              bytesTransferred: byteSize ?? 0,
+              speedBps: 0,
+              etaSeconds: null,
               direction: isOwn ? "outgoing" : "incoming",
               fromDeviceId: (item.fromDeviceId as string | null) ?? null,
               error: null,
@@ -253,7 +371,6 @@ export function useHubConnection() {
             mimeType: string | null;
             byteSize: number | null;
             thumbnailDataUrl: string | null;
-            checksum: string | null;
           };
           const fromDeviceId = message.fromDeviceId as string;
           const isOwn = fromDeviceId === deviceIdRef.current;
@@ -261,7 +378,7 @@ export function useHubConnection() {
             // Our own transfer echoed back once persisted; the optimistic record already exists.
             return;
           }
-          // Merge metadata into any record that chunks/completion may have already
+          // Merge metadata into any record that chunks may have already
           // created (see ensureIncomingRecord) instead of overwriting -- otherwise a
           // late-arriving "transfer-added" would reset progress/status back to 0.
           setTransferMap(current => {
@@ -273,8 +390,7 @@ export function useHubConnection() {
               fileName: transfer.fileName,
               mimeType: transfer.mimeType,
               byteSize: transfer.byteSize,
-              thumbnailDataUrl: transfer.thumbnailDataUrl,
-              checksum: transfer.checksum ?? null,
+              thumbnailDataUrl: existing?.thumbnailDataUrl ?? transfer.thumbnailDataUrl,
               direction: "incoming",
               fromDeviceId,
             });
@@ -282,37 +398,65 @@ export function useHubConnection() {
           });
           return;
         }
-        case "transfer-chunk": {
-          const { transferId, index, total, data, fromDeviceId } = message as { transferId: string; index: number; total: number; data: string; fromDeviceId: string };
+        case "transfer-thumbnail": {
+          const { transferId, thumbnailDataUrl, fromDeviceId } = message as { transferId: string; thumbnailDataUrl: string; fromDeviceId?: string };
           if (fromDeviceId === deviceIdRef.current) return;
-          ensureIncomingRecord(transferId, fromDeviceId);
-          const buffer = chunkBufferRef.current.get(transferId) ?? [];
-          buffer[index] = data;
-          chunkBufferRef.current.set(transferId, buffer);
-          const received = buffer.filter(Boolean).length;
-          const progress = total > 0 ? Math.round((received / total) * 100) : 0;
-          updateTransfer(transferId, { progress, status: "receiving" });
+          updateTransfer(transferId, { thumbnailDataUrl });
+          return;
+        }
+        case "transfer-ack": {
+          const { transferId, receivedBytes } = message as { transferId: string; receivedBytes: number };
+          if (fileCacheRef.current.has(transferId)) {
+            ackedBytesRef.current.set(transferId, receivedBytes);
+          }
+          return;
+        }
+        case "transfer-pause": {
+          const { transferId } = message as { transferId: string };
+          updateTransfer(transferId, { status: "paused" });
+          return;
+        }
+        case "transfer-resume": {
+          const { transferId } = message as { transferId: string };
+          updateTransfer(transferId, current => ({ status: current.direction === "outgoing" ? "sending" : "receiving" }));
           return;
         }
         case "transfer-complete": {
-          const { transferId, fromDeviceId } = message as { transferId: string; fromDeviceId?: string };
+          const { transferId, fromDeviceId, checksum, byteSize } = message as {
+            transferId: string;
+            fromDeviceId?: string;
+            checksum?: string | null;
+            byteSize?: number | null;
+          };
           if (fromDeviceId && fromDeviceId === deviceIdRef.current) {
-            updateTransfer(transferId, { status: "complete", progress: 100 });
+            // Our own send already finalized locally when the send loop finished.
             return;
           }
           ensureIncomingRecord(transferId, fromDeviceId ?? null);
-          const buffer = chunkBufferRef.current.get(transferId);
-          chunkBufferRef.current.delete(transferId);
-          if (!buffer || buffer.filter(Boolean).length === 0) {
-            updateTransfer(transferId, { status: "failed", error: "No data was received." });
-            return;
+          let state = receiveStateRef.current.get(transferId);
+          if (!state) {
+            state = {
+              nextOffset: 0,
+              parts: [],
+              hasher: new Sha256Stream(),
+              speedTracker: new SpeedTracker(0),
+              lastAckSent: 0,
+              finalChecksum: null,
+              completeMeta: null,
+            };
+            receiveStateRef.current.set(transferId, state);
           }
-          const base64 = buffer.join("");
-          verifyIncomingTransfer(transferId, base64);
+          state.completeMeta = { checksum: checksum ?? null, byteSize: typeof byteSize === "number" ? byteSize : 0 };
+          if (state.completeMeta.byteSize === 0 && state.nextOffset === 0) {
+            // Empty file: no chunk frame will have byte content beyond the marker one.
+            state.finalChecksum = state.finalChecksum ?? state.hasher.digestHex();
+          }
+          tryFinalizeIncoming(transferId);
           return;
         }
         case "transfer-failed": {
           const { transferId, reason } = message as { transferId: string; reason?: string };
+          receiveStateRef.current.delete(transferId);
           updateTransfer(transferId, { status: "failed", error: reason ?? "Transfer failed." });
           return;
         }
@@ -325,9 +469,11 @@ export function useHubConnection() {
           manualCloseRef.current = true;
           setStatus("expired");
           setError("This hub has expired.");
+          objectUrlsRef.current.forEach(url => URL.revokeObjectURL(url));
+          objectUrlsRef.current.clear();
           setTransferMap(new Map());
           fileCacheRef.current.clear();
-          chunkBufferRef.current.clear();
+          receiveStateRef.current.clear();
           return;
         case "error":
           setError((message as { message?: string }).message ?? "Something went wrong.");
@@ -337,6 +483,7 @@ export function useHubConnection() {
     });
 
     socket.addEventListener("close", () => {
+      connectedRef.current = false;
       if (manualCloseRef.current) {
         setStatus("idle");
         return;
@@ -357,7 +504,7 @@ export function useHubConnection() {
     socket.addEventListener("error", () => {
       setError("Couldn't reach the realtime server.");
     });
-  }, [clearReconnectTimer, ensureIncomingRecord, removeTransfer, updateTransfer, upsertTransfer, verifyIncomingTransfer]);
+  }, [clearReconnectTimer, ensureIncomingRecord, handleIncomingChunk, removeTransfer, tryFinalizeIncoming, updateTransfer]);
 
   const connect = useCallback(
     (hubCode: string, role: "host" | "guest", label: string) => {
@@ -379,50 +526,105 @@ export function useHubConnection() {
     clearReconnectTimer();
     socketRef.current?.close();
     socketRef.current = null;
+    connectedRef.current = false;
     hubCodeRef.current = null;
     setStatus("idle");
     setHub(null);
     setDevices([]);
+    objectUrlsRef.current.forEach(url => URL.revokeObjectURL(url));
+    objectUrlsRef.current.clear();
     setTransferMap(new Map());
     fileCacheRef.current.clear();
-    chunkBufferRef.current.clear();
+    receiveStateRef.current.clear();
+    ackedBytesRef.current.clear();
     sentSignaturesRef.current.clear();
     cancelledRef.current.clear();
+    pausedRef.current.clear();
   }, [clearReconnectTimer]);
 
-  /** Streams already-encoded chunks over the wire; used for every file kind identically. */
+  /**
+   * Streams a File in fixed-size slices directly as binary WebSocket frames --
+   * never reading (or holding) more than one chunk in memory at a time, and
+   * never base64-encoding anything. Handles pause/resume, cancellation, and
+   * automatically resumes from the last acknowledged byte after a reconnect
+   * (the read cursor and running checksum both live in this closure, so a
+   * dropped/rebuilt socket doesn't lose transfer progress).
+   */
   const transmitChunks = useCallback(
-    async (base64: string, transferId: string) => {
-      const socket = socketRef.current;
-      if (!socket || socket.readyState !== WebSocket.OPEN) {
-        throw new Error("Not connected to a hub yet.");
-      }
-      const chunks = chunkBase64(base64);
-      const total = chunks.length;
+    async (file: File, transferId: string) => {
+      const total = file.size;
+      const hasher = new Sha256Stream();
+      const speedTracker = new SpeedTracker(0);
+      let offset = 0;
+      let lastEpochSeen = reconnectEpochRef.current;
+      let sentAny = false;
 
-      for (let index = 0; index < chunks.length; index++) {
+      while (offset < total || !sentAny) {
         if (cancelledRef.current.has(transferId)) throw new Error("Cancelled.");
-        if (index > 0) await waitForDrain(socket);
-        if (socket.readyState !== WebSocket.OPEN) throw new Error("Connection dropped mid-transfer.");
-        socket.send(JSON.stringify({ type: "transfer-chunk", transferId, index, total, data: chunks[index] }));
-        updateTransfer(transferId, { progress: Math.round(((index + 1) / total) * 100) });
+
+        while (pausedRef.current.has(transferId)) {
+          if (cancelledRef.current.has(transferId)) throw new Error("Cancelled.");
+          await sleep(150);
+        }
+
+        // Wait for a live, fully-handshaked connection (covers both the
+        // initial send and resuming after a reconnect mid-transfer).
+        while (!connectedRef.current || !socketRef.current || socketRef.current.readyState !== WebSocket.OPEN) {
+          if (cancelledRef.current.has(transferId)) throw new Error("Cancelled.");
+          await sleep(200);
+        }
+
+        if (reconnectEpochRef.current !== lastEpochSeen) {
+          // The socket was rebuilt since our last send -- rewind to the last
+          // byte the receiver actually acknowledged so no gap is left behind.
+          offset = Math.min(offset, ackedBytesRef.current.get(transferId) ?? 0);
+          lastEpochSeen = reconnectEpochRef.current;
+        }
+
+        const socket = socketRef.current;
+        const end = Math.min(offset + DEFAULT_CHUNK_BYTES, total);
+        const slice = file.slice(offset, end);
+        // eslint-disable-next-line no-await-in-loop
+        const buffer = await slice.arrayBuffer();
+        const bytes = new Uint8Array(buffer);
+        hasher.update(bytes);
+        const isLast = end >= total;
+
+        // eslint-disable-next-line no-await-in-loop
+        await waitForDrain(socket);
+        if (socket.readyState !== WebSocket.OPEN) continue; // Dropped mid-wait; loop will re-wait for connectivity.
+
+        socket.send(encodeChunkFrame({ type: "chunk", transferId, offset, length: bytes.byteLength, isLast }, bytes));
+        offset = end;
+        sentAny = true;
+
+        const { speedBps } = speedTracker.sample(offset);
+        const etaSeconds = estimateEtaSeconds(total - offset, speedBps);
+        const progress = total > 0 ? Math.round((offset / total) * 100) : 100;
+        updateTransfer(transferId, { progress, bytesTransferred: offset, speedBps, etaSeconds, status: "sending" });
       }
 
-      socket.send(JSON.stringify({ type: "transfer-complete", transferId }));
-      updateTransfer(transferId, { status: "complete", progress: 100 });
+      const checksum = hasher.digestHex();
+      const socket = socketRef.current;
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: "transfer-complete", transferId, checksum, byteSize: total }));
+      }
+      return checksum;
     },
     [updateTransfer],
   );
 
   /**
-   * Sends any file kind through the exact same pipeline: read once as raw
-   * bytes, checksum, chunk, stream. Only the (optional) thumbnail step is
-   * image-specific -- it is skipped entirely for every other file type.
+   * Sends any file kind through the exact same pipeline: an instant
+   * "Preparing..." card appears synchronously (before any bytes are read),
+   * then the file streams to the hub chunk-by-chunk. Only the (optional)
+   * thumbnail step is image-specific -- it is skipped entirely for every
+   * other file type and never blocks the card or the transfer from starting.
    */
   const sendFile = useCallback(
     async (file: File, options: { force?: boolean } = {}) => {
       if (file.size > MAX_TRANSFER_BYTES) {
-        throw new Error(`That file is larger than the ${Math.round(MAX_TRANSFER_BYTES / (1024 * 1024))}MB limit.`);
+        throw new Error(`That file is larger than the ${Math.round(MAX_TRANSFER_BYTES / (1024 * 1024 * 1024))}GB limit.`);
       }
       const socket = socketRef.current;
       if (!socket || socket.readyState !== WebSocket.OPEN) {
@@ -436,34 +638,32 @@ export function useHubConnection() {
       const kind = detectFileKind(file.type, file.name);
       fileCacheRef.current.set(transferId, file);
       cancelledRef.current.delete(transferId);
+      pausedRef.current.delete(transferId);
+      ackedBytesRef.current.set(transferId, 0);
 
-      // Read the original bytes exactly once (no canvas/re-encoding) to derive
-      // both the transfer payload and its SHA-256 checksum from the same data.
-      // Thumbnails are only generated for images -- every other kind previews
-      // with a generic type icon in the UI instead.
-      const [thumbnail, { base64, checksum, byteLength }] = await Promise.all([
-        kind === "image" ? generateThumbnail(file) : Promise.resolve({ dataUrl: "", width: 0, height: 0 }),
-        readFileForTransfer(file),
-      ]);
-
+      // Card appears instantly -- everything below this point is metadata we
+      // already have synchronously from the File object itself, no I/O yet.
       upsertTransfer({
         id: transferId,
         kind,
         fileName: file.name,
         mimeType: file.type,
-        byteSize: byteLength,
-        thumbnailDataUrl: thumbnail.dataUrl || null,
-        fullDataUrl: `data:${file.type || "application/octet-stream"};base64,${base64}`,
+        byteSize: file.size,
+        thumbnailDataUrl: null,
+        fullDataUrl: null,
         status: "uploading",
         progress: 0,
+        bytesTransferred: 0,
+        speedBps: 0,
+        etaSeconds: null,
         direction: "outgoing",
         fromDeviceId: deviceIdRef.current,
         error: null,
         duplicate: isDuplicate,
         historical: false,
         createdAt: Date.now(),
-        checksum,
-        verified: true,
+        checksum: null,
+        verified: false,
       });
 
       try {
@@ -475,13 +675,42 @@ export function useHubConnection() {
             kind,
             fileName: file.name,
             mimeType: file.type,
-            byteSize: byteLength,
-            thumbnailDataUrl: thumbnail.dataUrl || null,
-            checksum,
+            byteSize: file.size,
           }),
         );
+
+        // Thumbnails decode straight from the File (no whole-file read) and
+        // never block the transfer -- they arrive as a follow-up update.
+        if (kind === "image") {
+          generateThumbnail(file)
+            .then(thumbnail => {
+              if (!thumbnail.dataUrl) return;
+              updateTransfer(transferId, { thumbnailDataUrl: thumbnail.dataUrl });
+              const currentSocket = socketRef.current;
+              if (currentSocket && currentSocket.readyState === WebSocket.OPEN) {
+                currentSocket.send(JSON.stringify({ type: "transfer-thumbnail", transferId, thumbnailDataUrl: thumbnail.dataUrl }));
+              }
+            })
+            .catch(() => {});
+        }
+
         updateTransfer(transferId, { status: "sending" });
-        await transmitChunks(base64, transferId);
+        const checksum = await transmitChunks(file, transferId);
+
+        // The file is already resident locally -- an object URL is a cheap,
+        // zero-copy way to preview/download/copy it without re-reading bytes.
+        const objectUrl = URL.createObjectURL(file);
+        objectUrlsRef.current.set(transferId, objectUrl);
+        updateTransfer(transferId, {
+          status: "complete",
+          progress: 100,
+          bytesTransferred: file.size,
+          speedBps: 0,
+          etaSeconds: null,
+          fullDataUrl: objectUrl,
+          checksum,
+          verified: true,
+        });
         return transferId;
       } catch (err) {
         const cancelled = cancelledRef.current.has(transferId);
@@ -491,6 +720,7 @@ export function useHubConnection() {
         throw err;
       } finally {
         cancelledRef.current.delete(transferId);
+        pausedRef.current.delete(transferId);
       }
     },
     [transmitChunks, updateTransfer, upsertTransfer],
@@ -518,7 +748,32 @@ export function useHubConnection() {
 
   const cancelTransfer = useCallback((transferId: string) => {
     cancelledRef.current.add(transferId);
+    pausedRef.current.delete(transferId);
   }, []);
+
+  const pauseTransfer = useCallback(
+    (transferId: string) => {
+      pausedRef.current.add(transferId);
+      updateTransfer(transferId, { status: "paused" });
+      const socket = socketRef.current;
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: "transfer-pause", transferId }));
+      }
+    },
+    [updateTransfer],
+  );
+
+  const resumeTransfer = useCallback(
+    (transferId: string) => {
+      pausedRef.current.delete(transferId);
+      updateTransfer(transferId, { status: "sending" });
+      const socket = socketRef.current;
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: "transfer-resume", transferId }));
+      }
+    },
+    [updateTransfer],
+  );
 
   const retryTransfer = useCallback(
     async (transferId: string) => {
@@ -548,6 +803,7 @@ export function useHubConnection() {
       manualCloseRef.current = true;
       clearReconnectTimer();
       socketRef.current?.close();
+      objectUrlsRef.current.forEach(url => URL.revokeObjectURL(url));
     },
     [clearReconnectTimer],
   );
@@ -564,6 +820,8 @@ export function useHubConnection() {
     sendFile,
     sendFiles,
     cancelTransfer,
+    pauseTransfer,
+    resumeTransfer,
     retryTransfer,
     deleteTransfer,
   };

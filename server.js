@@ -110,10 +110,10 @@ async function sweepExpiredHubs() {
 /** hubId -> Map<deviceId, { socket, label, role }> */
 const hubConnections = new Map();
 
-// Keep in sync with lib/image.ts's MAX_TRANSFER_BYTES. This caps whole files
-// (not individual chunks, which stay small regardless) to bound memory use
-// in this ephemeral, memory-only relay.
-const MAX_TRANSFER_BYTES = 50 * 1024 * 1024;
+// Keep in sync with lib/transfer-protocol.ts's MAX_TRANSFER_BYTES. Files are
+// streamed chunk-by-chunk and never buffered whole in this relay, so this is
+// only a sanity ceiling on the declared size, not a memory constraint.
+const MAX_TRANSFER_BYTES = 20 * 1024 * 1024 * 1024;
 
 function broadcastPresence(hubId) {
   const connections = hubConnections.get(hubId);
@@ -141,6 +141,15 @@ function broadcastToHub(hubId, message, { excludeDeviceId } = {}) {
   for (const [deviceId, info] of connections.entries()) {
     if (excludeDeviceId && deviceId === excludeDeviceId) continue;
     if (info.socket.readyState === info.socket.OPEN) info.socket.send(payload);
+  }
+}
+
+function broadcastBinaryToHub(hubId, buffer, { excludeDeviceId } = {}) {
+  const connections = hubConnections.get(hubId);
+  if (!connections) return;
+  for (const [deviceId, info] of connections.entries()) {
+    if (excludeDeviceId && deviceId === excludeDeviceId) continue;
+    if (info.socket.readyState === info.socket.OPEN) info.socket.send(buffer, { binary: true });
   }
 }
 
@@ -190,27 +199,28 @@ async function handleTransferStart(socket, state, message) {
     sendJson(socket, { type: "error", message: "Join a hub before sending a transfer." });
     return;
   }
-  const { transferId, kind, fileName, mimeType, byteSize, thumbnailDataUrl, checksum } = message;
+  const { transferId, kind, fileName, mimeType, byteSize } = message;
   if (typeof byteSize === "number" && byteSize > MAX_TRANSFER_BYTES) {
-    sendJson(socket, { type: "transfer-failed", transferId, reason: `That file is larger than the ${Math.round(MAX_TRANSFER_BYTES / (1024 * 1024))}MB limit.` });
+    sendJson(socket, { type: "transfer-failed", transferId, reason: `That file is larger than the ${Math.round(MAX_TRANSFER_BYTES / (1024 * 1024 * 1024))}GB limit.` });
     return;
   }
 
-  // Broadcast BEFORE persisting. "transfer-chunk" relays have zero DB latency,
-  // so if we awaited the insert here first, chunks sent right after this
-  // message (and even "transfer-complete") could race ahead and reach a
+  // Broadcast BEFORE persisting. Chunk relays (binary frames) have zero DB
+  // latency, so if we awaited the insert here first, chunks sent right after
+  // this message (and even "transfer-complete") could race ahead and reach a
   // receiver before the record this message creates does -- leaving the
-  // receiver's progress UI stuck with nothing to attach updates to.
+  // receiver's progress UI stuck with nothing to attach updates to. The
+  // thumbnail (if any) follows separately via "transfer-thumbnail" once the
+  // sender has generated it, so it never blocks this instant card.
   broadcastToHub(state.hubId, {
     type: "transfer-added",
     transfer: {
       id: transferId,
-      kind: kind || "image",
+      kind: kind || "file",
       fileName: fileName || null,
       mimeType: mimeType || null,
       byteSize: typeof byteSize === "number" ? byteSize : null,
-      thumbnailDataUrl: thumbnailDataUrl || null,
-      checksum: checksum || null,
+      thumbnailDataUrl: null,
     },
     fromDeviceId: state.deviceId,
   });
@@ -220,11 +230,11 @@ async function handleTransferStart(socket, state, message) {
     id: transferId,
     hubId,
     senderDeviceId: state.deviceId,
-    kind: kind || "image",
+    kind: kind || "file",
     fileName: fileName || null,
     mimeType: mimeType || null,
     byteSize: typeof byteSize === "number" ? byteSize : null,
-    thumbnailData: thumbnailDataUrl || null,
+    thumbnailData: null,
     status: "uploading",
   }).catch(error => {
     // eslint-disable-next-line no-console
@@ -233,25 +243,34 @@ async function handleTransferStart(socket, state, message) {
   extendHubExpiry(hubId).catch(() => {});
 }
 
-function handleTransferChunk(socket, state, message) {
+/**
+ * Relays a raw binary chunk frame (see lib/transfer-protocol.ts for the wire
+ * format) to every other device in the hub, verbatim and unparsed. The
+ * server never buffers, decodes, or persists file bytes -- it is a pure
+ * passthrough, which is what keeps memory use flat regardless of file size.
+ */
+function handleBinaryChunk(socket, state, buffer) {
   if (!state.hubId || !state.deviceId) return;
-  const { transferId, index, total, data } = message;
-  broadcastToHub(
-    state.hubId,
-    { type: "transfer-chunk", transferId, index, total, data, fromDeviceId: state.deviceId },
-    { excludeDeviceId: state.deviceId },
-  );
+  broadcastBinaryToHub(state.hubId, buffer, { excludeDeviceId: state.deviceId });
 }
 
 function handleTransferComplete(socket, state, message) {
   if (!state.hubId || !state.deviceId) return;
-  const { transferId } = message;
-  broadcastToHub(state.hubId, { type: "transfer-complete", transferId, fromDeviceId: state.deviceId });
+  const { transferId, checksum, byteSize } = message;
+  broadcastToHub(state.hubId, { type: "transfer-complete", transferId, checksum: checksum || null, byteSize: typeof byteSize === "number" ? byteSize : null, fromDeviceId: state.deviceId });
   markTransferDelivered(transferId).catch(error => {
     // eslint-disable-next-line no-console
     console.error("Failed to mark transfer delivered:", error.message);
   });
   extendHubExpiry(state.hubId).catch(() => {});
+}
+
+/** Lightweight control messages relayed as-is to the rest of the hub (thumbnail
+ * follow-ups, chunk acks for resume tracking, and pause/resume notices). None
+ * of these carry file bytes, so no size limits or DB writes are involved. */
+function handleRelayedControl(socket, state, message) {
+  if (!state.hubId || !state.deviceId) return;
+  broadcastToHub(state.hubId, { ...message, fromDeviceId: state.deviceId }, { excludeDeviceId: state.deviceId });
 }
 
 async function handleTransferFailedReport(socket, state, message) {
@@ -303,7 +322,9 @@ async function main() {
     handle(req, res, parsedUrl);
   });
 
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
+  // Payload cap covers one binary chunk frame (default 256KB payload + a small
+  // JSON header) with generous headroom, plus any JSON control message.
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 });
 
   server.on("upgrade", (request, socket, head) => {
     const { pathname } = parse(request.url);
@@ -329,7 +350,14 @@ async function main() {
       ws.ping();
     }, HEARTBEAT_INTERVAL_MS);
 
-    ws.on("message", async raw => {
+    ws.on("message", async (raw, isBinary) => {
+      // File bytes arrive as binary frames (see lib/transfer-protocol.ts) and
+      // are relayed verbatim -- never parsed as JSON, never buffered whole.
+      if (isBinary) {
+        handleBinaryChunk(ws, state, raw);
+        return;
+      }
+
       let message;
       try {
         message = JSON.parse(raw.toString());
@@ -339,10 +367,13 @@ async function main() {
       try {
         if (message.type === "hello") await handleHello(ws, state, message);
         else if (message.type === "transfer-start") await handleTransferStart(ws, state, message);
-        else if (message.type === "transfer-chunk") handleTransferChunk(ws, state, message);
         else if (message.type === "transfer-complete") await handleTransferComplete(ws, state, message);
         else if (message.type === "transfer-failed") await handleTransferFailedReport(ws, state, message);
         else if (message.type === "transfer-delete") await handleTransferDelete(ws, state, message);
+        else if (message.type === "transfer-thumbnail") handleRelayedControl(ws, state, message);
+        else if (message.type === "transfer-ack") handleRelayedControl(ws, state, message);
+        else if (message.type === "transfer-pause") handleRelayedControl(ws, state, message);
+        else if (message.type === "transfer-resume") handleRelayedControl(ws, state, message);
         else if (message.type === "ping") sendJson(ws, { type: "pong" });
       } catch (error) {
         sendJson(ws, { type: "error", message: error instanceof Error ? error.message : "Unexpected server error." });

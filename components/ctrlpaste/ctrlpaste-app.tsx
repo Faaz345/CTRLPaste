@@ -566,6 +566,8 @@ export function CtrlPasteApp() {
             onSendFiles={handleSendFiles}
             onRetry={handleRetryTransfer}
             onCancel={connection.cancelTransfer}
+            onPause={connection.pauseTransfer}
+            onResume={connection.resumeTransfer}
             onDelete={connection.deleteTransfer}
           />
         )}
