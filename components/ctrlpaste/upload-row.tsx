@@ -1,0 +1,18 @@
+import { ClipboardCopy, Download, Eye, FileText, Film, Image as ImageIcon, MoreHorizontal, Trash2 } from "lucide-react";
+import { IconButton } from "@/components/ui/button";
+import { ProgressBar, StatusBadge } from "@/components/ui/status-badge";
+import type { UploadItem } from "@/lib/data";
+
+function FilePreview({ item, large = false }: { item: UploadItem; large?: boolean }) {
+  const size = large ? "size-20" : "size-10";
+  const icon = item.type === "video" ? Film : item.type === "text" ? FileText : item.type === "image" ? ImageIcon : FileText;
+  const Icon = icon;
+  if (item.type === "image") return <div className={`${size} relative shrink-0 overflow-hidden rounded-[8px] bg-gradient-to-br ${item.accent}`} aria-label="Image preview"><div className="absolute inset-x-0 bottom-0 h-[52%] bg-[#111827]/15" /><div className="absolute top-[26%] left-[17%] size-[18%] rounded-full bg-white/75" /><div className="absolute right-[12%] bottom-[22%] h-[28%] w-[58%] -skew-x-12 rounded-tl-[100%] bg-white/60" /></div>;
+  return <div className={`${size} grid shrink-0 place-items-center rounded-[8px] bg-gradient-to-br ${item.accent} text-cp-app-ink`}><Icon className={large ? "size-7" : "size-4"} /></div>;
+}
+
+export function UploadRow({ item, onAction, card = false }: { item: UploadItem; onAction: (message: string) => void; card?: boolean }) {
+  const actions = <div className="flex shrink-0 items-center gap-0.5"><IconButton label={`Preview ${item.name}`} onClick={() => onAction(`Previewing ${item.name}`)}><Eye className="size-3.5" /></IconButton><IconButton label={`Copy ${item.name}`} onClick={() => onAction(`${item.name} copied to clipboard.`)}><ClipboardCopy className="size-3.5" /></IconButton><IconButton label={`Download ${item.name}`} onClick={() => onAction(`${item.name} downloaded.`)}><Download className="size-3.5" /></IconButton><IconButton label={`Delete ${item.name}`} onClick={() => onAction(`${item.name} moved to trash.`)}><Trash2 className="size-3.5" /></IconButton></div>;
+  if (card) return <article className="group rounded-card border border-cp-border bg-cp-surface p-3 shadow-xs transition-[border-color,box-shadow] duration-200 hover:border-cp-border-strong hover:shadow-sm"><div className="flex gap-3"><FilePreview item={item} large /><div className="min-w-0 flex-1"><div className="flex items-start justify-between gap-2"><p className="truncate text-sm font-medium text-cp-app-ink">{item.name}</p><StatusBadge status={item.status} /></div><p className="mt-1 text-xs text-cp-slate">{item.size} · {item.device}</p>{item.status === "Uploading" && <div className="mt-3"><ProgressBar value={item.progress ?? 0} /><p className="mt-1 text-[11px] text-cp-slate">{item.progress}% uploaded</p></div>}</div></div><div className="mt-3 flex items-center justify-between border-t border-cp-border pt-2"><span className="text-[11px] text-cp-slate">{item.time}</span>{actions}</div></article>;
+  return <article className="group flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3 transition-colors hover:bg-cp-canvas sm:flex-nowrap"><FilePreview item={item} /><div className="min-w-[180px] flex-1"><p className="truncate text-sm font-medium text-cp-app-ink">{item.name}</p><p className="mt-0.5 text-xs text-cp-slate">{item.size} · {item.device} · {item.time}</p>{item.status === "Uploading" && <div className="mt-2 max-w-xs"><ProgressBar value={item.progress ?? 0} /></div>}</div><div className="ml-auto flex items-center gap-2"><StatusBadge status={item.status} />{actions}<IconButton label={`More options for ${item.name}`} onClick={() => onAction(`More options for ${item.name}`)} className="hidden sm:inline-flex"><MoreHorizontal className="size-4" /></IconButton></div></article>;
+}
