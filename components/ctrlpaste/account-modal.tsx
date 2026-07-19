@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
-import { Cloud, LogIn, Mail, Sparkles } from "lucide-react";
+import { Cloud, Eye, EyeOff, LogIn, Mail, Sparkles } from "lucide-react";
 import { WorldButton } from "@/components/ctrlpaste/world-button";
 import type { Identity } from "@/lib/identity";
 
@@ -37,6 +37,7 @@ export function AccountModal({
   const [mode, setMode] = useState<"login" | "signup">("signup");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const googleSlot = useRef<HTMLDivElement>(null);
@@ -133,15 +134,25 @@ export function AccountModal({
         </label>
         <label className="mt-3 block text-left">
           <span className="mb-1.5 block text-xs font-semibold text-[#30255D]">Password</span>
-          <input
-            type="password"
-            autoComplete={mode === "signup" ? "new-password" : "current-password"}
-            value={password}
-            onChange={event => setPassword(event.target.value)}
-            onKeyDown={event => { if (event.key === "Enter" && !busy) submit(); }}
-            placeholder="8+ characters"
-            className="focus-ring h-12 w-full rounded-[14px] border border-[#DCD6FF] bg-white/75 px-4 text-sm font-semibold text-[#30255D] outline-none placeholder:font-normal placeholder:text-[#A7A0C6]"
-          />
+          <div className="relative">
+            <input
+              type={showPassword ? "text" : "password"}
+              autoComplete={mode === "signup" ? "new-password" : "current-password"}
+              value={password}
+              onChange={event => setPassword(event.target.value)}
+              onKeyDown={event => { if (event.key === "Enter" && !busy) submit(); }}
+              placeholder="8+ characters"
+              className="focus-ring h-12 w-full rounded-[14px] border border-[#DCD6FF] bg-white/75 px-4 pr-11 text-sm font-semibold text-[#30255D] outline-none placeholder:font-normal placeholder:text-[#A7A0C6]"
+            />
+            <button
+              type="button"
+              onClick={() => setShowPassword(!showPassword)}
+              className="absolute right-3 top-1/2 -translate-y-1/2 text-[#A7A0C6] hover:text-[#625884]"
+              aria-label={showPassword ? "Hide password" : "Show password"}
+            >
+              {showPassword ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+            </button>
+          </div>
         </label>
 
         {error && <p className="mt-3 text-center text-xs font-semibold text-[#B4457E]">{error}</p>}

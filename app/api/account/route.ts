@@ -119,13 +119,21 @@ export async function POST(request: NextRequest) {
       let user = await findUserByEmail(email);
       if (action === "signup") {
         if (user) return NextResponse.json({ error: "An account with that email already exists — log in instead." }, { status: 409 });
-        user = await createUser({
-          id: randomUUID(),
-          email,
-          passwordHash: await hashPassword(password),
-          username: typeof body.username === "string" ? body.username.slice(0, 24) : null,
-          avatar: typeof body.avatar === "string" ? body.avatar.slice(0, 8) : null,
-        });
+        try {
+          user = await createUser({
+            id: randomUUID(),
+            email,
+            passwordHash: await hashPassword(password),
+            username: typeof body.username === "string" ? body.username.slice(0, 24) : null,
+            avatar: typeof body.avatar === "string" ? body.avatar.slice(0, 8) : null,
+          });
+        } catch (err) {
+          // Catch username collision (23505 = unique_violation on users_username_lower_idx).
+          if (err && typeof err === "object" && "code" in err && err.code === "23505") {
+            return NextResponse.json({ error: "That username is already taken — pick a different one." }, { status: 409 });
+          }
+          throw err; // re-throw other errors to the outer catch
+        }
       } else {
         if (!user || !user.password_hash || !(await verifyPassword(password, user.password_hash))) {
           return NextResponse.json({ error: "Email or password is incorrect." }, { status: 401 });

@@ -150,21 +150,43 @@ export function CtrlPasteApp() {
   const restoredAccount = useRef(false);
 
   // A signed-in visitor gets their saved identity (and hub spot) back automatically.
+  // Hubs are ephemeral (TTL + in-memory routing, wiped on server restart), so the
+  // saved hubX/hubY only records WHERE the hub sits -- we must mint a fresh hub and
+  // re-host at that spot, otherwise the building renders "live" with no backing
+  // connection and the QR badge is stuck on "Connecting…" forever.
   useEffect(() => {
     if (!account.ready || !account.account || restoredAccount.current) return;
     restoredAccount.current = true;
     const saved = account.account;
     if (saved.username) saveIdentity({ username: saved.username, avatar: saved.avatar ?? "🙂" });
     if (typeof saved.hubX === "number" && typeof saved.hubY === "number") {
-      setOwnHubPosition({ x: saved.hubX, y: saved.hubY });
+      const spot = { x: saved.hubX, y: saved.hubY };
+      setOwnHubPosition(spot);
       setCeremonyStage(5);
+      createHubRequest()
+        .then(created => connection.connect(created.code, "host", saved.username ?? "This device"))
+        .catch(() => {
+          // Backend unreachable: leave the hub spot placed but surface the failure
+          // rather than spinning on "Connecting…" indefinitely.
+          setToast("Couldn't restore your hub. Reload to try again.");
+          window.setTimeout(() => setToast(null), 3200);
+        });
     }
-  }, [account.ready, account.account, saveIdentity]);
+  }, [account.ready, account.account, saveIdentity, connection]);
 
   // Signed in: persist identity edits and hub moves to the profile (debounced for drags).
+  const lastSavedProfile = useRef<string | null>(null);
   useEffect(() => {
     if (!account.account || !identity) return;
+    const snapshot = JSON.stringify({
+      username: identity.username,
+      avatar: identity.avatar,
+      hubX: ownHubPosition?.x ?? null,
+      hubY: ownHubPosition?.y ?? null,
+    });
+    if (snapshot === lastSavedProfile.current) return;
     const timer = setTimeout(() => {
+      lastSavedProfile.current = snapshot;
       account.saveProfile({
         username: identity.username,
         avatar: identity.avatar,
@@ -185,10 +207,17 @@ export function CtrlPasteApp() {
       body: JSON.stringify({ action: "device", label: navigator.userAgent.includes("Mobile") ? "Mobile browser" : "Desktop browser" }),
     }).catch(() => {});
   }, [account.account]);
+
+  // Derive only the NEW completions this render (not yet recorded).
+  const newCompletions = useMemo(() => {
+    if (!account.account) return [];
+    return connection.transfers.filter(t => t.status === "complete" && !t.historical && !recordedTransfers.current.has(t.id));
+  }, [account.account, connection.transfers]);
+
+  // Fire ONCE per new completion, not on every render.
   useEffect(() => {
-    if (!account.account) return;
-    for (const t of connection.transfers) {
-      if (t.status !== "complete" || t.historical || recordedTransfers.current.has(t.id)) continue;
+    if (newCompletions.length === 0) return;
+    for (const t of newCompletions) {
       recordedTransfers.current.add(t.id);
       fetch("/api/account", {
         method: "POST",
@@ -196,7 +225,7 @@ export function CtrlPasteApp() {
         body: JSON.stringify({ action: "record-transfer", id: t.id, kind: t.kind, fileName: t.fileName, mimeType: t.mimeType, byteSize: t.byteSize, direction: t.direction }),
       }).catch(() => {});
     }
-  }, [account.account, connection.transfers]);
+  }, [newCompletions]);
 
   const hasHub = ownHubPosition !== null;
   const isCreating = ceremonyStage > 0 && ceremonyStage < 5;
