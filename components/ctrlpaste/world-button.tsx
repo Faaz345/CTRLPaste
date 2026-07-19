@@ -14,6 +14,7 @@ export function WorldButton({
   variant = "primary",
   ariaLabel,
   title,
+  disabled,
 }: {
   children: React.ReactNode;
   className?: string;
@@ -21,6 +22,7 @@ export function WorldButton({
   variant?: keyof typeof styles;
   ariaLabel?: string;
   title?: string;
+  disabled?: boolean;
 }) {
   return (
     <button
@@ -29,8 +31,9 @@ export function WorldButton({
       onClick={onClick}
       aria-label={ariaLabel}
       title={title}
+      disabled={disabled}
       className={cn(
-        "focus-ring inline-flex min-h-11 items-center justify-center gap-2 rounded-[16px] px-4 text-sm font-semibold transition-[transform,box-shadow,background-color] duration-200",
+        "focus-ring inline-flex min-h-11 items-center justify-center gap-2 rounded-[16px] px-4 text-sm font-semibold transition-[transform,box-shadow,background-color] duration-200 disabled:pointer-events-none disabled:opacity-50",
         styles[variant],
         className,
       )}

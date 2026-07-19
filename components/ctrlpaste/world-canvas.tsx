@@ -2,75 +2,72 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { motion } from "framer-motion";
-import { Clipboard, FolderUp, Image as ImageIcon, ImagePlus, Sparkles } from "lucide-react";
+import { Hand, ImagePlus, Sparkles } from "lucide-react";
 import { HubBuilding } from "@/components/ctrlpaste/hub-building";
 import { WorldButton } from "@/components/ctrlpaste/world-button";
 import {
-  ANONYMOUS_HUBS,
+  AMBIENT_CLOUDS,
+  AMBIENT_PARTICLES,
   WORLD_HEIGHT,
   WORLD_WIDTH,
   ZOOM_MAX,
   ZOOM_MIN,
   clampCamera,
   generateDecorations,
+  screenToWorld,
+  toneForId,
   zoomAt,
   type Camera,
   type ScreenPoint,
   type WorldPoint,
 } from "@/lib/world";
+import type { WorldHub } from "@/lib/world-presence";
 import { cn } from "@/lib/utils";
 
 const DECORATIONS = generateDecorations();
 
-const AMBIENT_ROUTES: { id: string; from: WorldPoint; to: WorldPoint; icon: typeof ImageIcon; color: string; delay: number }[] = [
-  { id: "r1", from: { x: 900, y: 620 }, to: { x: 2050, y: 480 }, icon: ImageIcon, color: "#7C5CFF", delay: 0.4 },
-  { id: "r2", from: { x: 2050, y: 480 }, to: { x: 3120, y: 940 }, icon: Clipboard, color: "#FF61D6", delay: 1.6 },
-  { id: "r3", from: { x: 1120, y: 1620 }, to: { x: 1780, y: 2260 }, icon: FolderUp, color: "#35E0FF", delay: 2.4 },
-  { id: "r4", from: { x: 2860, y: 1980 }, to: { x: 2380, y: 1420 }, icon: ImageIcon, color: "#FFD166", delay: 3.1 },
-];
-
-function TransferToken({ from, to, delay, color, icon: Icon }: { from: WorldPoint; to: WorldPoint; delay: number; color: string; icon: typeof ImageIcon }) {
-  return (
-    <motion.div
-      aria-hidden="true"
-      initial={{ opacity: 0, x: from.x, y: from.y, scale: 0.75 }}
-      animate={{ opacity: [0, 1, 1, 0], x: [from.x, (from.x + to.x) / 2, to.x], y: [from.y, (from.y + to.y) / 2, to.y], scale: [0.75, 1, 0.9] }}
-      transition={{ duration: 3.8, delay, repeat: Infinity, repeatDelay: 2.2, ease: "easeInOut" }}
-      className="absolute z-20 grid size-8 -translate-x-1/2 -translate-y-1/2 place-items-center rounded-xl border border-white/80 bg-white/82 shadow-sm backdrop-blur"
-      style={{ color }}
-    >
-      <Icon className="size-4" />
-    </motion.div>
-  );
-}
-
-export type OwnHub = { position: WorldPoint; creating: boolean; status: string; expiring?: boolean };
+export type OwnHub = { position: WorldPoint; creating: boolean; status: string; expiring?: boolean; avatar?: string; name?: string };
 
 export function WorldCanvas({
   camera,
   onCameraChange,
   ownHub,
+  peerHubs = [],
   onEmptyGroundInteract,
   onHubClick,
   onOwnHubClick,
+  onOwnHubMove,
   onDropFiles,
   extraChildren,
   className,
+  viewportRef: externalViewportRef,
 }: {
   camera: Camera;
   onCameraChange: (camera: Camera) => void;
   ownHub: OwnHub | null;
+  /** Real connected sessions' hubs, live from the websocket world roster. */
+  peerHubs?: WorldHub[];
   onEmptyGroundInteract: (screenPoint: ScreenPoint) => void;
   onHubClick: (hubId: string) => void;
   onOwnHubClick: () => void;
+  /** Called continuously while the user drags their own hub to a new spot. */
+  onOwnHubMove?: (world: WorldPoint) => void;
   onDropFiles?: (files: File[]) => void;
   extraChildren?: React.ReactNode;
   className?: string;
+  /** Optional: receives the viewport element so the parent can measure the true camera viewport (not the window). */
+  viewportRef?: React.MutableRefObject<HTMLElement | null>;
 }) {
   const viewportRef = useRef<HTMLElement>(null);
+  // Expose the viewport element to the parent so app-level camera moves
+  // (fly-to-hub, button zoom) measure the REAL canvas, not window.inner*.
+  useEffect(() => {
+    if (externalViewportRef) externalViewportRef.current = viewportRef.current;
+  });
   const [isPanning, setIsPanning] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
   const dragState = useRef<{ pointerId: number; startX: number; startY: number; startCamera: Camera; moved: boolean } | null>(null);
+  const hubDragState = useRef<{ pointerId: number; startX: number; startY: number; moved: boolean } | null>(null);
   const pinchState = useRef<{ pointers: Map<number, ScreenPoint>; startDistance: number; startCamera: Camera } | null>(null);
 
   const clampToViewport = useCallback(
@@ -91,15 +88,34 @@ export function WorldCanvas({
     (event: React.PointerEvent<HTMLElement>) => {
       const target = event.target as HTMLElement;
       const point = getRelativePoint(event.clientX, event.clientY);
+      // Grabbing your own hub starts a hub drag instead of a camera pan.
+      if (onOwnHubMove && target.closest("[data-own-hub]")) {
+        hubDragState.current = { pointerId: event.pointerId, startX: point.x, startY: point.y, moved: false };
+        (event.target as HTMLElement).setPointerCapture?.(event.pointerId);
+        return;
+      }
       if (target.closest("[data-world-interactive]")) return;
       dragState.current = { pointerId: event.pointerId, startX: point.x, startY: point.y, startCamera: camera, moved: false };
       (event.target as HTMLElement).setPointerCapture?.(event.pointerId);
     },
-    [camera, getRelativePoint],
+    [camera, getRelativePoint, onOwnHubMove],
   );
 
   const handlePointerMove = useCallback(
     (event: React.PointerEvent<HTMLElement>) => {
+      const hubDrag = hubDragState.current;
+      if (hubDrag && hubDrag.pointerId === event.pointerId) {
+        const point = getRelativePoint(event.clientX, event.clientY);
+        if (!hubDrag.moved && Math.hypot(point.x - hubDrag.startX, point.y - hubDrag.startY) > 6) hubDrag.moved = true;
+        if (hubDrag.moved && onOwnHubMove) {
+          const world = screenToWorld(point, camera);
+          onOwnHubMove({
+            x: Math.min(WORLD_WIDTH - 120, Math.max(120, world.x)),
+            y: Math.min(WORLD_HEIGHT - 120, Math.max(120, world.y)),
+          });
+        }
+        return;
+      }
       const drag = dragState.current;
       if (!drag || drag.pointerId !== event.pointerId) return;
       const point = getRelativePoint(event.clientX, event.clientY);
@@ -113,11 +129,19 @@ export function WorldCanvas({
         onCameraChange(clampToViewport({ ...drag.startCamera, x: drag.startCamera.x + dx, y: drag.startCamera.y + dy }));
       }
     },
-    [clampToViewport, getRelativePoint, onCameraChange],
+    [camera, clampToViewport, getRelativePoint, onCameraChange, onOwnHubMove],
   );
 
   const handlePointerUp = useCallback(
     (event: React.PointerEvent<HTMLElement>) => {
+      const hubDrag = hubDragState.current;
+      if (hubDrag && hubDrag.pointerId === event.pointerId) {
+        // If the hub actually moved, swallow the click the browser fires next
+        // so dropping the hub doesn't also open the hub panel.
+        if (hubDrag.moved) suppressHubClick.current = true;
+        hubDragState.current = null;
+        return;
+      }
       const drag = dragState.current;
       if (!drag || drag.pointerId !== event.pointerId) return;
       const wasClick = !drag.moved;
@@ -130,6 +154,7 @@ export function WorldCanvas({
     },
     [getRelativePoint, onEmptyGroundInteract],
   );
+  const suppressHubClick = useRef(false);
 
   const handleWheel = useCallback(
     (event: React.WheelEvent<HTMLElement>) => {
@@ -171,12 +196,43 @@ export function WorldCanvas({
     if (activePointers.current.size < 2) pinchState.current = null;
   }, []);
 
+  // Keep the camera cover-fitted to the ACTUAL canvas element on mount and on
+  // every element resize (sidebar collapse, grid changes, window resize alike).
+  // ResizeObserver measures the true viewport; window.resize alone misses
+  // layout-driven size changes. Reads the latest camera via a ref so a resize
+  // never restores a stale position.
+  const cameraRef = useRef(camera);
+  cameraRef.current = camera;
   useEffect(() => {
-    const handleResize = () => onCameraChange(clampToViewport(camera));
-    window.addEventListener("resize", handleResize);
-    return () => window.removeEventListener("resize", handleResize);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    const element = viewportRef.current;
+    if (!element) return;
+    // Reclamp ONLY on real size changes. ResizeObserver auto-fires once on
+    // observe; acting on that initial fire races the app's initial centering
+    // (cameraRef updates during render, so the callback would clobber the
+    // freshly-centered camera with the stale identity camera). Mount-time
+    // clamping is already handled by the out-of-bounds effect below, which
+    // reads the current camera directly.
+    let lastWidth = element.getBoundingClientRect().width;
+    let lastHeight = element.getBoundingClientRect().height;
+    const observer = new ResizeObserver(() => {
+      const rect = element.getBoundingClientRect();
+      if (Math.abs(rect.width - lastWidth) < 1 && Math.abs(rect.height - lastHeight) < 1) return;
+      lastWidth = rect.width;
+      lastHeight = rect.height;
+      onCameraChange(clampCamera(cameraRef.current, rect.width, rect.height));
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [onCameraChange]);
+
+  // Safety net: any camera that arrives out of bounds (button zoom, fly-to, etc.)
+  // is snapped back inside the world so no source can reveal out-of-world space.
+  useEffect(() => {
+    const clamped = clampToViewport(camera);
+    if (Math.abs(clamped.x - camera.x) > 0.5 || Math.abs(clamped.y - camera.y) > 0.5 || Math.abs(clamped.zoom - camera.zoom) > 0.001) {
+      onCameraChange(clamped);
+    }
+  }, [camera, clampToViewport, onCameraChange]);
 
   const worldTransform = useMemo(
     () => `translate3d(${camera.x}px, ${camera.y}px, 0) scale(${camera.zoom})`,
@@ -188,7 +244,7 @@ export function WorldCanvas({
       ref={viewportRef}
       role="application"
       aria-label="Interactive transfer world. Drag to pan, scroll to zoom, click empty ground for actions."
-      className={cn("world-viewport relative min-h-[570px] overflow-hidden rounded-[28px] border border-white/75 shadow-[0_26px_65px_rgba(98,77,168,.16)] sm:min-h-[640px] lg:min-h-0", isPanning && "is-panning", className)}
+      className={cn("world-viewport relative min-h-[570px] overflow-hidden rounded-[28px] border border-white/75 shadow-[0_26px_65px_rgba(98,77,168,.16)] sm:min-h-[640px] lg:h-full lg:min-h-[480px]", isPanning && "is-panning", className)}
       onPointerDown={event => {
         handlePointerDown(event);
         onTouchPointerDown(event);
@@ -227,6 +283,23 @@ export function WorldCanvas({
         style={{ width: WORLD_WIDTH, height: WORLD_HEIGHT, transform: worldTransform, transformOrigin: "0 0", willChange: "transform" }}
       >
         <div aria-hidden="true" className="canvas-grid absolute inset-0 opacity-80" style={{ width: WORLD_WIDTH, height: WORLD_HEIGHT }} />
+        <div aria-hidden="true" className="world-aurora absolute inset-0" style={{ width: WORLD_WIDTH, height: WORLD_HEIGHT }} />
+        {AMBIENT_CLOUDS.map(cloud => (
+          <span
+            key={cloud.id}
+            aria-hidden="true"
+            className="cloud world-cloud"
+            style={{ left: cloud.x, top: cloud.y, transform: `scale(${cloud.scale})`, animationDuration: `${cloud.duration}s` }}
+          />
+        ))}
+        {AMBIENT_PARTICLES.map(particle => (
+          <span
+            key={particle.id}
+            aria-hidden="true"
+            className="particle"
+            style={{ left: particle.x, top: particle.y, "--particle-color": particle.color, "--particle-duration": `${particle.duration}s` } as React.CSSProperties}
+          />
+        ))}
         {DECORATIONS.map(deco => (
           <span
             key={deco.id}
@@ -235,43 +308,41 @@ export function WorldCanvas({
             style={{ left: deco.x, top: deco.y, transform: `translate(-50%, -100%) scale(${deco.scale})` }}
           />
         ))}
-        <svg aria-hidden="true" width={WORLD_WIDTH} height={WORLD_HEIGHT} className="absolute inset-0">
-          {AMBIENT_ROUTES.map(route => (
-            <path
-              key={route.id}
-              d={`M${route.from.x} ${route.from.y} Q ${(route.from.x + route.to.x) / 2} ${(route.from.y + route.to.y) / 2 - 60} ${route.to.x} ${route.to.y}`}
-              fill="none"
-              className="transfer-path"
-              strokeWidth={3}
-              style={{ "--path-color": route.color } as React.CSSProperties}
-            />
-          ))}
-        </svg>
-        {AMBIENT_ROUTES.map(route => (
-          <TransferToken key={route.id} from={route.from} to={route.to} delay={route.delay} color={route.color} icon={route.icon} />
-        ))}
-        {ANONYMOUS_HUBS.map(hub => (
-          <HubBuilding
+        {peerHubs.map(hub => (
+          <motion.div
             key={hub.id}
-            tone={hub.tone}
-            name={hub.name}
-            status={hub.status}
-            desaturated
-            className="z-10"
+            className="absolute z-10"
+            initial={false}
+            animate={{ left: hub.x, top: hub.y }}
+            transition={{ type: "spring", stiffness: 120, damping: 20 }}
             style={{ left: hub.x, top: hub.y }}
-            onClick={() => onHubClick(hub.id)}
-          />
+          >
+            <HubBuilding
+              tone={toneForId(hub.name)}
+              name={hub.name}
+              avatar={hub.avatar}
+              status="Online"
+              onClick={() => onHubClick(hub.id)}
+            />
+          </motion.div>
         ))}
         {ownHub && (
           <HubBuilding
             own
             creating={ownHub.creating}
             expiring={ownHub.expiring}
-            tone="purple"
+            avatar={ownHub.avatar}
+            tone={toneForId(ownHub.name ?? "")}
             status={ownHub.status}
-            className="z-30"
+            className="z-30 cursor-grab active:cursor-grabbing"
             style={{ left: ownHub.position.x, top: ownHub.position.y }}
-            onClick={onOwnHubClick}
+            onClick={() => {
+              if (suppressHubClick.current) {
+                suppressHubClick.current = false;
+                return;
+              }
+              onOwnHubClick();
+            }}
           />
         )}
         {extraChildren}
@@ -282,6 +353,19 @@ export function WorldCanvas({
             <ImagePlus className="size-8" />
             <p className="text-sm font-bold">Drop files to send</p>
           </div>
+        </div>
+      )}
+      {!ownHub && !isDragOver && (
+        <div className="pointer-events-none absolute inset-x-0 top-6 z-30 flex justify-center px-4">
+          <motion.div
+            initial={{ opacity: 0, y: -10 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.5, ease: [0.22, 0.8, 0.2, 1] }}
+            className="glass-panel mascot-trigger flex items-center gap-2.5 rounded-full px-4 py-2 text-center shadow-sm"
+          >
+            <motion.span animate={{ scale: [1, 1.2, 1] }} transition={{ duration: 1.6, repeat: Infinity }} className="mascot-react grid size-6 shrink-0 place-items-center rounded-full bg-[#EDE9FF] text-[#5B3DE0]"><Hand className="size-3.5" /></motion.span>
+            <p className="text-xs font-semibold text-[#30255D] sm:text-sm">Tap anywhere to build your first hub.</p>
+          </motion.div>
         </div>
       )}
     </section>

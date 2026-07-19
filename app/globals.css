@@ -210,6 +210,30 @@ button { cursor: pointer; }
 .world-viewport { cursor: grab; touch-action: none; }
 .world-viewport.is-panning { cursor: grabbing; }
 
+.world-aurora {
+  pointer-events: none;
+  background:
+    radial-gradient(circle at 20% 30%, rgb(124 92 255 / 0.12), transparent 26%),
+    radial-gradient(circle at 78% 22%, rgb(53 224 255 / 0.12), transparent 28%),
+    radial-gradient(circle at 62% 74%, rgb(255 97 214 / 0.11), transparent 30%);
+  background-size: 160% 160%;
+  animation: aurora-shift 30s ease-in-out infinite alternate;
+  mix-blend-mode: screen;
+}
+
+.world-cloud {
+  pointer-events: none;
+  opacity: 0.7;
+  animation-name: cloud-drift;
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+  animation-direction: alternate;
+  will-change: transform;
+}
+
+@keyframes aurora-shift { from { background-position: 0% 0%; } to { background-position: 100% 100%; } }
+@keyframes cloud-drift { from { translate: 0 0; } to { translate: 70px -22px; } }
+
 .ground-layer {
   position: absolute;
   inset: 0;
@@ -246,4 +270,49 @@ button { cursor: pointer; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; scroll-behavior: auto !important; transition-duration: 0.01ms !important; }
+}
+
+/* ---- Micro-interaction polish (no redesign): depth, reflections, mascot ---- */
+
+/* A subtle lift + deepened shadow on hover for clickable cards/chips. */
+.hover-lift { transition: transform var(--motion-standard) var(--ease-standard), box-shadow var(--motion-standard) var(--ease-standard); }
+.hover-lift:hover { transform: translateY(-2px); box-shadow: 0 18px 40px rgb(74 56 130 / 0.18), inset 0 1px 0 rgb(255 255 255 / 0.85); }
+.hover-lift:active { transform: translateY(0); transition-duration: var(--motion-fast); }
+
+/* Sweeping glass reflection that glides across a panel on hover. */
+.glass-sheen { position: relative; overflow: hidden; isolation: isolate; }
+.glass-sheen::after {
+  content: ""; position: absolute; inset: 0; z-index: 1; pointer-events: none;
+  background: linear-gradient(115deg, transparent 30%, rgb(255 255 255 / 0.55) 47%, transparent 62%);
+  transform: translateX(-140%); transition: transform 720ms var(--ease-standard);
+}
+.glass-sheen:hover::after { transform: translateX(140%); }
+
+/* Playful mascot reaction: gentle wiggle + lift when its container is hovered. */
+.mascot-react { transition: transform var(--motion-standard) var(--ease-standard); transform-origin: 50% 85%; }
+.mascot-trigger:hover .mascot-react { animation: mascot-wiggle 620ms var(--ease-standard); }
+@keyframes mascot-wiggle {
+  0% { transform: rotate(0) translateY(0); }
+  25% { transform: rotate(-7deg) translateY(-3px); }
+  55% { transform: rotate(6deg) translateY(-1px); }
+  80% { transform: rotate(-3deg) translateY(0); }
+  100% { transform: rotate(0) translateY(0); }
+}
+
+/* Shimmer for loading / "connecting" text states. */
+.shimmer-text {
+  background: linear-gradient(100deg, currentColor 30%, color-mix(in srgb, currentColor 35%, transparent) 50%, currentColor 70%);
+  background-size: 220% 100%; -webkit-background-clip: text; background-clip: text; color: transparent;
+  animation: shimmer-slide 1.4s ease-in-out infinite;
+}
+@keyframes shimmer-slide { from { background-position: 180% 0; } to { background-position: -60% 0; } }
+
+/* Soft pulsing halo for live/connecting indicator dots. */
+.pulse-dot { animation: pulse-dot 1.8s ease-in-out infinite; }
+@keyframes pulse-dot { 0%, 100% { box-shadow: 0 0 0 0 rgb(34 197 94 / 0.35); } 50% { box-shadow: 0 0 0 6px rgb(34 197 94 / 0); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .glass-sheen::after, .shimmer-text, .pulse-dot { animation: none !important; transition: none !important; }
+  .mascot-trigger:hover .mascot-react { animation: none !important; }
+  .glass-sheen:hover::after { transform: translateX(-140%); }
 }
