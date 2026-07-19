@@ -40,36 +40,36 @@ export type RadialAction =
 
 export type RadialContext = "empty-space" | "no-hub" | "has-hub-elsewhere" | "near-own-hub";
 
-type Petal = { label: RadialAction; icon: typeof House; tone: string; emoji: string };
+type Petal = { label: RadialAction; icon: typeof House; tone: string };
 
 const PETAL_SETS: Record<RadialContext, Petal[]> = {
   "empty-space": [
-    { label: "Create Hub Here", icon: House, tone: "#7C5CFF", emoji: "🏠" },
-    { label: "Join Existing Hub", icon: HeartHandshake, tone: "#35E0FF", emoji: "🔗" },
-    { label: "Send Files", icon: FolderUp, tone: "#7DFF9E", emoji: "📁" },
-    { label: "Paste Clipboard", icon: Clipboard, tone: "#FF61D6", emoji: "📋" },
-    { label: "Cancel", icon: X, tone: "#FFD166", emoji: "❌" },
+    { label: "Create Hub Here", icon: House, tone: "#7C5CFF" },
+    { label: "Join Existing Hub", icon: HeartHandshake, tone: "#35E0FF" },
+    { label: "Send Files", icon: FolderUp, tone: "#7DFF9E" },
+    { label: "Paste Clipboard", icon: Clipboard, tone: "#FF61D6" },
+    { label: "Cancel", icon: X, tone: "#FFD166" },
   ],
   "no-hub": [
-    { label: "Create Hub Here", icon: House, tone: "#7C5CFF", emoji: "🏠" },
-    { label: "Join with Code", icon: Keyboard, tone: "#FFD166", emoji: "⌨️" },
-    { label: "Scan QR", icon: ScanLine, tone: "#35E0FF", emoji: "📷" },
-    { label: "Explore the World", icon: MapPin, tone: "#7DFF9E", emoji: "🗺️" },
-    { label: "What is this?", icon: Sparkles, tone: "#FF61D6", emoji: "✨" },
+    { label: "Create Hub Here", icon: House, tone: "#7C5CFF" },
+    { label: "Join with Code", icon: Keyboard, tone: "#FFD166" },
+    { label: "Scan QR", icon: ScanLine, tone: "#35E0FF" },
+    { label: "Explore the World", icon: MapPin, tone: "#7DFF9E" },
+    { label: "What is this?", icon: Sparkles, tone: "#FF61D6" },
   ],
   "has-hub-elsewhere": [
-    { label: "Go to My Hub", icon: House, tone: "#7C5CFF", emoji: "🏠" },
-    { label: "Send Clipboard", icon: Clipboard, tone: "#FF61D6", emoji: "📋" },
-    { label: "Send Files", icon: FolderUp, tone: "#7DFF9E", emoji: "📁" },
-    { label: "Join Another Hub", icon: HeartHandshake, tone: "#35E0FF", emoji: "🔗" },
-    { label: "Move My Hub Here", icon: Sparkles, tone: "#FFD166", emoji: "✨" },
+    { label: "Go to My Hub", icon: House, tone: "#7C5CFF" },
+    { label: "Send Clipboard", icon: Clipboard, tone: "#FF61D6" },
+    { label: "Send Files", icon: FolderUp, tone: "#7DFF9E" },
+    { label: "Join Another Hub", icon: HeartHandshake, tone: "#35E0FF" },
+    { label: "Move My Hub Here", icon: Sparkles, tone: "#FFD166" },
   ],
   "near-own-hub": [
-    { label: "Open Hub", icon: House, tone: "#7C5CFF", emoji: "🏠" },
-    { label: "Show QR", icon: QrCode, tone: "#35E0FF", emoji: "📱" },
-    { label: "Copy Hub Code", icon: Keyboard, tone: "#FFD166", emoji: "⌨️" },
-    { label: "Pair New Device", icon: UserPlus, tone: "#7DFF9E", emoji: "➕" },
-    { label: "End Session", icon: LogOut, tone: "#FF61D6", emoji: "👋" },
+    { label: "Open Hub", icon: House, tone: "#7C5CFF" },
+    { label: "Show QR", icon: QrCode, tone: "#35E0FF" },
+    { label: "Copy Hub Code", icon: Keyboard, tone: "#FFD166" },
+    { label: "Pair New Device", icon: UserPlus, tone: "#7DFF9E" },
+    { label: "End Session", icon: LogOut, tone: "#FF61D6" },
   ],
 };
 
@@ -154,15 +154,17 @@ export function RadialMenu({
               transition={{ type: "spring", stiffness: 480, damping: 24, delay: index * 0.035 }}
               whileTap={{ scale: 0.9 }}
               className={cn(
-                "focus-ring absolute grid size-[54px] place-items-center rounded-[18px] border border-white/90 bg-white/82 text-xl shadow-[0_6px_15px_rgba(76,54,145,.15)]",
+                "focus-ring absolute grid size-[54px] place-items-center rounded-[18px] border border-white/90 bg-white/85 shadow-[0_6px_15px_rgba(76,54,145,.15)]",
                 isSelected && "ring-2 ring-white/90",
               )}
-              style={{ boxShadow: isSelected ? `0 0 0 4px ${petal.tone}33, 0 6px 15px rgba(76,54,145,.15)` : undefined }}
+              style={{
+                boxShadow: isSelected ? `0 0 0 4px ${petal.tone}33, 0 6px 15px rgba(76,54,145,.15)` : undefined,
+                background: isSelected ? `linear-gradient(135deg, #ffffff, ${petal.tone}1f)` : undefined,
+              }}
               aria-label={petal.label}
               title={petal.label}
             >
-              <span aria-hidden="true">{petal.emoji}</span>
-              <Icon className="sr-only size-5" style={{ color: petal.tone }} />
+              <Icon className="size-[22px]" strokeWidth={2.2} style={{ color: petal.tone }} />
             </motion.button>
           );
         })}

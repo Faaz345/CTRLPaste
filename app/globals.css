@@ -65,6 +65,16 @@
 
 * { border-color: var(--line); }
 html { min-width: 320px; background: var(--canvas); }
+/* Themed cursors: brand-purple arrow site-wide, pointer hand on interactive
+ * elements. Coordinate hotspots (first two numbers) align with the SVG tip.
+ * System keyword after the URL is the mandatory fallback. */
+html, body { cursor: url("/cursor-arrow.svg") 4 2, auto; }
+a, button, [role="button"], [role="menuitem"], label, summary, select,
+input[type="checkbox"], input[type="radio"], input[type="submit"],
+input[type="button"], input[type="file"], .mascot-trigger {
+  cursor: url("/cursor-pointer.svg") 8 3, pointer;
+}
+:disabled, [aria-disabled="true"] { cursor: not-allowed; }
 body {
   margin: 0;
   background: var(--canvas);
@@ -209,6 +219,11 @@ button { cursor: pointer; }
 
 .world-viewport { cursor: grab; touch-action: none; }
 .world-viewport.is-panning { cursor: grabbing; }
+/* Text-entry fields keep the native I-beam (the broad html/body arrow rule
+ * would otherwise override them). */
+input[type="text"], input[type="email"], input[type="password"],
+input[type="search"], input[type="number"], input[type="url"],
+input[type="tel"], textarea { cursor: text; }
 
 .world-aurora {
   pointer-events: none;
