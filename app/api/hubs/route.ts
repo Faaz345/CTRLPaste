@@ -2,8 +2,10 @@ import { NextResponse } from "next/server";
 import { randomUUID } from "node:crypto";
 import { createHub } from "@/lib/db";
 import { generateHubCode } from "@/lib/codes";
+import { clientIp, fail, rateLimit, tooMany } from "@/lib/http";
 
-export async function POST() {
+export async function POST(request: Request) {
+  if (!rateLimit(`hub-create:${clientIp(request)}`, 30, 60_000)) return tooMany();
   try {
     const id = randomUUID();
     let code = generateHubCode();
@@ -21,6 +23,6 @@ export async function POST() {
     if (!hub) throw new Error("Failed to create hub.");
     return NextResponse.json({ id: hub.id, code: hub.code, expiresAt: hub.expires_at });
   } catch (error) {
-    return NextResponse.json({ error: error instanceof Error ? error.message : "Failed to create hub." }, { status: 500 });
+    return fail(error, "Failed to create hub.");
   }
 }

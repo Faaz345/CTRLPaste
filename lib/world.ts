@@ -1,5 +1,13 @@
 import type { HubTone } from "@/components/ctrlpaste/hub-building";
 
+/** Stable tone for a live hub, hashed from its id so it never flickers. */
+export function toneForId(id: string): HubTone {
+  const tones: HubTone[] = ["green", "cyan", "purple", "pink", "yellow"];
+  let hash = 0;
+  for (let i = 0; i < id.length; i++) hash = (hash * 31 + id.charCodeAt(i)) >>> 0;
+  return tones[hash % tones.length];
+}
+
 /** Logical size of the infinite-feeling world, in world units (px at zoom 1). */
 export const WORLD_WIDTH = 4000;
 export const WORLD_HEIGHT = 3000;
@@ -8,24 +16,12 @@ export const ZOOM_MIN = 0.6;
 export const ZOOM_MAX = 1.6;
 export const ZOOM_DEFAULT = 1;
 
-/** How far the camera may pan past the world bounds before clamping. */
-const PAN_MARGIN = 420;
-
 /** Minimum world-unit distance from a click to count as "near" a hub. */
 export const HUB_PROXIMITY_RADIUS = 170;
 
 export type Camera = { x: number; y: number; zoom: number };
 export type WorldPoint = { x: number; y: number };
 export type ScreenPoint = { x: number; y: number };
-
-export type AnonymousHub = {
-  id: string;
-  x: number;
-  y: number;
-  tone: HubTone;
-  name: string;
-  status: string;
-};
 
 export type Decoration = {
   id: string;
@@ -35,16 +31,28 @@ export type Decoration = {
   scale: number;
 };
 
-/** Deterministic anonymous hubs, hand-placed so the world always feels alive on arrival. */
-export const ANONYMOUS_HUBS: AnonymousHub[] = [
-  { id: "a", x: 900, y: 620, tone: "green", name: "PixelPanda", status: "Sending" },
-  { id: "b", x: 2050, y: 480, tone: "cyan", name: "CodeNinja", status: "Receiving" },
-  { id: "c", x: 3120, y: 940, tone: "purple", name: "NeonFox", status: "Sharing" },
-  { id: "d", x: 1120, y: 1620, tone: "pink", name: "ByteBunny", status: "Sending" },
-  { id: "e", x: 2860, y: 1980, tone: "yellow", name: "SkyWalker", status: "Idle" },
-  { id: "f", x: 1780, y: 2260, tone: "cyan", name: "DevDuck", status: "Receiving" },
-  { id: "g", x: 2380, y: 1420, tone: "pink", name: "CryptoCat", status: "Idle" },
+/** Deterministic ambient decor floating in world space — clouds drift, particles twinkle. */
+export const AMBIENT_CLOUDS: { id: string; x: number; y: number; scale: number; duration: number }[] = [
+  { id: "c1", x: 1500, y: 900, scale: 1.1, duration: 26 },
+  { id: "c2", x: 2400, y: 820, scale: 0.85, duration: 32 },
+  { id: "c3", x: 2900, y: 1300, scale: 1.25, duration: 29 },
+  { id: "c4", x: 1300, y: 1400, scale: 0.95, duration: 34 },
+  { id: "c5", x: 2600, y: 1950, scale: 1.05, duration: 28 },
+  { id: "c6", x: 1600, y: 2200, scale: 1.15, duration: 31 },
+  { id: "c7", x: 2100, y: 1500, scale: 0.9, duration: 30 },
 ];
+
+export const AMBIENT_PARTICLES: { id: string; x: number; y: number; color: string; duration: number }[] = (() => {
+  const random = seededRandom(23);
+  const colors = ["#7C5CFF", "#FF61D6", "#35E0FF", "#FFD166", "#7DFF9E"];
+  return Array.from({ length: 34 }, (_, index) => ({
+    id: `p-${index}`,
+    x: random() * WORLD_WIDTH,
+    y: random() * WORLD_HEIGHT,
+    color: colors[index % colors.length],
+    duration: 5 + random() * 6,
+  }));
+})();
 
 /** Small deterministic PRNG so decoration scatter is stable across renders/sessions. */
 function seededRandom(seed: number) {
@@ -66,8 +74,6 @@ export function generateDecorations(seed = 7): Decoration[] {
   for (let x = cell / 2; x < WORLD_WIDTH; x += cell) {
     for (let y = cell / 2; y < WORLD_HEIGHT; y += cell) {
       if (random() > 0.42) continue;
-      const tooCloseToHub = ANONYMOUS_HUBS.some(hub => Math.hypot(hub.x - x, hub.y - y) < 220);
-      if (tooCloseToHub) continue;
       const jitterX = (random() - 0.5) * cell * 0.6;
       const jitterY = (random() - 0.5) * cell * 0.6;
       decorations.push({
@@ -82,15 +88,39 @@ export function generateDecorations(seed = 7): Decoration[] {
   return decorations;
 }
 
+/**
+ * Smallest zoom at which the finite world still fully covers the given viewport.
+ * This is what guarantees the camera can never see past the world edge into
+ * empty space — the root cause of the "large whitespace" and "decorations
+ * vanish when zooming out" bugs. The world never resizes; only this floor moves
+ * with the viewport so every screen size sees the same world, cover-fitted.
+ */
+export function coverZoom(viewportWidth: number, viewportHeight: number): number {
+  return Math.max(viewportWidth / WORLD_WIDTH, viewportHeight / WORLD_HEIGHT);
+}
+
+/** Effective min zoom for a viewport: never below the cover floor. */
+export function minZoomFor(viewportWidth: number, viewportHeight: number): number {
+  return Math.max(ZOOM_MIN, coverZoom(viewportWidth, viewportHeight));
+}
+
+/**
+ * Clamps the camera so the world always fills the viewport with no gaps.
+ * Zoom is floored to the cover zoom, then x/y are constrained to keep the
+ * scaled world edges flush with (or beyond) the viewport edges — strictly, with
+ * no pan margin, so no out-of-world void is ever revealed.
+ */
 export function clampCamera(camera: Camera, viewportWidth: number, viewportHeight: number): Camera {
-  const scaledWidth = WORLD_WIDTH * camera.zoom;
-  const scaledHeight = WORLD_HEIGHT * camera.zoom;
-  const minX = Math.min(PAN_MARGIN, viewportWidth - scaledWidth - PAN_MARGIN);
-  const maxX = Math.max(PAN_MARGIN, viewportWidth - scaledWidth + PAN_MARGIN);
-  const minY = Math.min(PAN_MARGIN, viewportHeight - scaledHeight - PAN_MARGIN);
-  const maxY = Math.max(PAN_MARGIN, viewportHeight - scaledHeight + PAN_MARGIN);
+  const zoom = Math.min(ZOOM_MAX, Math.max(minZoomFor(viewportWidth, viewportHeight), camera.zoom));
+  const scaledWidth = WORLD_WIDTH * zoom;
+  const scaledHeight = WORLD_HEIGHT * zoom;
+  // With cover zoom guaranteed, scaled >= viewport, so max >= min (well-formed).
+  const minX = viewportWidth - scaledWidth; // right edge flush
+  const maxX = 0; // left edge flush
+  const minY = viewportHeight - scaledHeight;
+  const maxY = 0;
   return {
-    zoom: camera.zoom,
+    zoom,
     x: Math.min(maxX, Math.max(minX, camera.x)),
     y: Math.min(maxY, Math.max(minY, camera.y)),
   };

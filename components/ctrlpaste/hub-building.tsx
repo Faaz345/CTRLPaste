@@ -17,6 +17,7 @@ const tones: Record<HubTone, { color: string; flag: string }> = {
 export function HubBuilding({
   tone = "purple",
   name,
+  avatar,
   status,
   own = false,
   creating = false,
@@ -28,6 +29,7 @@ export function HubBuilding({
 }: {
   tone?: HubTone;
   name?: string;
+  avatar?: string;
   status: string;
   own?: boolean;
   creating?: boolean;
@@ -44,9 +46,12 @@ export function HubBuilding({
     <button
       type="button"
       data-world-interactive
+      data-own-hub={own || undefined}
       onClick={onClick}
       aria-label={`${own ? "Your" : name ?? "Anonymous"} hub. ${status}`}
-      className={cn("focus-ring group absolute flex flex-col items-center text-left", desaturated && "opacity-90 saturate-[0.8]", className)}
+      // -translate keeps the HOUSE center on the hub's world (x, y), so
+      // proximity checks, ceremony overlays, and hub-to-hub lines all agree.
+      className={cn("focus-ring group absolute flex -translate-x-1/2 -translate-y-[52px] flex-col items-center text-left", desaturated && "opacity-90 saturate-[0.8]", className)}
       style={{ "--hub-color": expiring ? "#FFD166" : palette.color, "--hub-flag": palette.flag, ...style } as CSSProperties}
     >
       <motion.div
@@ -55,6 +60,11 @@ export function HubBuilding({
         className={cn("relative", creating && "build-rise", (isReceiving || isSending) && "hub-active")}
       >
         <span className="hub-halo" />
+        {avatar && (
+          <span className="glass-panel absolute -top-4 left-1/2 z-10 grid size-9 -translate-x-1/2 place-items-center rounded-full text-lg shadow-sm" aria-hidden="true">
+            {avatar}
+          </span>
+        )}
         <div className="hub-building">
           <span className="hub-base" />
           <span className="hub-body" />

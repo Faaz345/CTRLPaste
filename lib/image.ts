@@ -1,15 +1,9 @@
 "use client";
 
-// This module hosts the codec utilities shared by the (file-type agnostic)
-// transfer pipeline -- base64/checksum helpers used for every file kind --
-// plus a couple of image-only conveniences (thumbnailing, clipboard image
-// copy) that only apply when the transferred file happens to be an image.
-
-/** Matches the server's MAX_TRANSFER_BYTES in server.js. Keep these in sync. */
-export const MAX_TRANSFER_BYTES = 50 * 1024 * 1024;
-
-/** Base64 chunk size in characters (~36KB binary per chunk). */
-export const CHUNK_SIZE = 48_000;
+// Image-only conveniences (thumbnailing, clipboard image copy, downloads).
+// These never sit on the hot path of the file-type-agnostic streaming
+// transfer pipeline (see lib/transfer-protocol.ts + lib/use-hub-connection.ts) --
+// they only apply to how a transferred file is *previewed* once it's here.
 
 export type Thumbnail = { dataUrl: string; width: number; height: number };
 
@@ -32,58 +26,6 @@ export async function generateThumbnail(file: File, maxDimension = 480, quality 
   bitmap.close?.();
   const dataUrl = canvas.toDataURL("image/jpeg", quality);
   return { dataUrl, width, height };
-}
-
-/**
- * Converts an ArrayBuffer to base64 without re-encoding/recompressing the
- * underlying bytes -- this is a lossless, reversible text encoding of the
- * exact original binary data (chunked to avoid call-stack limits on large
- * files when spreading into String.fromCharCode).
- */
-export function arrayBufferToBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer);
-  let binary = "";
-  const chunkSize = 0x8000;
-  for (let index = 0; index < bytes.length; index += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(index, index + chunkSize));
-  }
-  return btoa(binary);
-}
-
-export function base64ToArrayBuffer(base64: string): ArrayBuffer {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
-  return bytes.buffer;
-}
-
-/** SHA-256 checksum (hex) of raw bytes, used to verify sender/receiver integrity after every transfer. */
-export async function sha256Hex(buffer: ArrayBuffer): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", buffer);
-  return Array.from(new Uint8Array(digest))
-    .map(byte => byte.toString(16).padStart(2, "0"))
-    .join("");
-}
-
-/**
- * Reads a file exactly once as raw bytes and derives both the base64 payload
- * (for transfer) and a SHA-256 checksum (for integrity verification) from the
- * same ArrayBuffer -- the original bytes are never decoded, resized, or
- * re-encoded through canvas/image APIs.
- */
-export async function readFileForTransfer(file: File): Promise<{ base64: string; checksum: string; byteLength: number }> {
-  const buffer = await file.arrayBuffer();
-  const [base64, checksum] = await Promise.all([Promise.resolve(arrayBufferToBase64(buffer)), sha256Hex(buffer)]);
-  return { base64, checksum, byteLength: buffer.byteLength };
-}
-
-/** Splits a base64 string into fixed-size chunks for progressive, resumable-feeling transfer. */
-export function chunkBase64(base64: string, chunkSize = CHUNK_SIZE): string[] {
-  const chunks: string[] = [];
-  for (let index = 0; index < base64.length; index += chunkSize) {
-    chunks.push(base64.slice(index, index + chunkSize));
-  }
-  return chunks.length ? chunks : [""];
 }
 
 /** Lightweight signature to catch obvious duplicate sends within a session (not cryptographic). */

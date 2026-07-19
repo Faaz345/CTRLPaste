@@ -17,7 +17,14 @@ export function getPool(): Pool {
       connectionString: process.env.DATABASE_URL,
       ssl: { rejectUnauthorized: false },
       max: 5,
+      // Don't let a slow/hung query pin a connection or a request forever.
+      statement_timeout: 10_000,
+      connectionTimeoutMillis: 10_000,
+      idleTimeoutMillis: 30_000,
     });
+    // A pool 'error' on an idle client (e.g. Neon closing a cold connection)
+    // is emitted on the pool itself; without a listener it crashes the process.
+    global.__ctrlpastePool.on("error", err => console.error("pg pool error:", err.message));
   }
   return global.__ctrlpastePool;
 }
@@ -147,4 +154,103 @@ export async function sweepExpiredHubs(): Promise<string[]> {
   const pool = getPool();
   const result = await pool.query<{ code: string }>(`delete from hubs where expires_at < now() returning code`);
   return result.rows.map(row => row.code);
+}
+
+// ---- Permanent accounts (opt-in). Anonymous mode never calls any of these. ----
+
+export type UserRow = {
+  id: string;
+  email: string;
+  google_sub: string | null;
+  password_hash: string | null;
+  username: string | null;
+  avatar: string | null;
+  hub_x: number | null;
+  hub_y: number | null;
+  created_at: string;
+};
+
+export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+
+export async function findUserByEmail(email: string): Promise<UserRow | null> {
+  await ensureSchema();
+  const result = await getPool().query<UserRow>(`select * from users where lower(email) = lower($1)`, [email]);
+  return result.rows[0] ?? null;
+}
+
+export async function findUserByGoogleSub(sub: string): Promise<UserRow | null> {
+  await ensureSchema();
+  const result = await getPool().query<UserRow>(`select * from users where google_sub = $1`, [sub]);
+  return result.rows[0] ?? null;
+}
+
+export async function createUser(row: { id: string; email: string; googleSub?: string | null; passwordHash?: string | null; username?: string | null; avatar?: string | null }): Promise<UserRow> {
+  await ensureSchema();
+  const result = await getPool().query<UserRow>(
+    `insert into users (id, email, google_sub, password_hash, username, avatar) values ($1, $2, $3, $4, $5, $6) returning *`,
+    [row.id, row.email, row.googleSub ?? null, row.passwordHash ?? null, row.username ?? null, row.avatar ?? null],
+  );
+  return result.rows[0];
+}
+
+export async function updateUserProfile(userId: string, patch: { username?: string; avatar?: string; hubX?: number; hubY?: number }): Promise<UserRow> {
+  await ensureSchema();
+  const result = await getPool().query<UserRow>(
+    `update users set
+       username = coalesce($2, username),
+       avatar = coalesce($3, avatar),
+       hub_x = coalesce($4, hub_x),
+       hub_y = coalesce($5, hub_y)
+     where id = $1 returning *`,
+    [userId, patch.username ?? null, patch.avatar ?? null, patch.hubX ?? null, patch.hubY ?? null],
+  );
+  return result.rows[0];
+}
+
+export async function createSession(token: string, userId: string): Promise<void> {
+  await ensureSchema();
+  await getPool().query(`insert into user_sessions (token, user_id, expires_at) values ($1, $2, $3)`, [token, userId, new Date(Date.now() + SESSION_TTL_MS)]);
+}
+
+export async function findSessionUser(token: string): Promise<UserRow | null> {
+  await ensureSchema();
+  const result = await getPool().query<UserRow>(
+    `select u.* from user_sessions s join users u on u.id = s.user_id where s.token = $1 and s.expires_at > now()`,
+    [token],
+  );
+  return result.rows[0] ?? null;
+}
+
+export async function deleteSession(token: string): Promise<void> {
+  await ensureSchema();
+  await getPool().query(`delete from user_sessions where token = $1`, [token]);
+}
+
+export async function touchUserDevice(userId: string, label: string): Promise<void> {
+  await ensureSchema();
+  await getPool().query(
+    `insert into user_devices (id, user_id, label) values (gen_random_uuid(), $1, $2)
+     on conflict (user_id, label) do update set last_seen_at = now()`,
+    [userId, label],
+  );
+}
+
+export async function listUserDevices(userId: string): Promise<{ id: string; label: string; first_seen_at: string; last_seen_at: string }[]> {
+  await ensureSchema();
+  const result = await getPool().query(`select id, label, first_seen_at, last_seen_at from user_devices where user_id = $1 order by last_seen_at desc`, [userId]);
+  return result.rows;
+}
+
+export async function recordUserTransfer(row: { id: string; userId: string; kind: string; fileName: string | null; mimeType: string | null; byteSize: number | null; direction: string }): Promise<void> {
+  await ensureSchema();
+  await getPool().query(
+    `insert into user_transfers (id, user_id, kind, file_name, mime_type, byte_size, direction) values ($1, $2, $3, $4, $5, $6, $7) on conflict (id) do nothing`,
+    [row.id, row.userId, row.kind, row.fileName, row.mimeType, row.byteSize, row.direction],
+  );
+}
+
+export async function listUserTransfers(userId: string, limit = 50): Promise<Record<string, unknown>[]> {
+  await ensureSchema();
+  const result = await getPool().query(`select * from user_transfers where user_id = $1 order by created_at desc limit $2`, [userId, limit]);
+  return result.rows;
 }

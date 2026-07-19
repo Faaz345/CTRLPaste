@@ -1,19 +1,26 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
+import { AnimatePresence, MotionConfig, motion } from "framer-motion";
 import QRCode from "qrcode";
-import { Clipboard, FolderUp, Grid3X3, HeartHandshake, House, Keyboard, MoreHorizontal, QrCode, Send, Sparkles, Volume2, VolumeX } from "lucide-react";
+import { Clipboard, CloudUpload, FolderUp, Grid3X3, HeartHandshake, House, Keyboard, MoreHorizontal, QrCode, Send, Sparkles, Volume2, VolumeX } from "lucide-react";
 import { CtrlPasteLogo, CtrlPasteMark } from "@/components/ctrlpaste/logo";
 import { WorldButton } from "@/components/ctrlpaste/world-button";
 import { WorldCanvas, ZoomCompass, type OwnHub } from "@/components/ctrlpaste/world-canvas";
 import { RadialMenu, resolveRadialContext, type RadialAction } from "@/components/ctrlpaste/radial-menu";
 import { HubPanel } from "@/components/ctrlpaste/hub-panel";
-import { ANONYMOUS_HUBS, HUB_PROXIMITY_RADIUS, WORLD_HEIGHT, WORLD_WIDTH, cameraCenteredOn, distance, screenToWorld, zoomAt, type Camera, type WorldPoint } from "@/lib/world";
+import { TransferFlights } from "@/components/ctrlpaste/transfer-flights";
+import { HubConnections } from "@/components/ctrlpaste/hub-connections";
+import { HUB_PROXIMITY_RADIUS, WORLD_HEIGHT, WORLD_WIDTH, cameraCenteredOn, clampCamera, distance, screenToWorld, zoomAt, type Camera, type WorldPoint } from "@/lib/world";
+import { useWorldPresence, groupToken } from "@/lib/world-presence";
 import { cn } from "@/lib/utils";
 import { createHubRequest, fetchHubRequest } from "@/lib/hub-client";
 import { normalizeHubCode } from "@/lib/codes";
 import { useHubConnection } from "@/lib/use-hub-connection";
+import { useIdentity } from "@/lib/identity";
+import { useAccount } from "@/lib/use-account";
+import { AccountModal } from "@/components/ctrlpaste/account-modal";
+import { OnboardingModal } from "@/components/ctrlpaste/onboarding-modal";
 
 type Drawer = "qr" | "code" | null;
 
@@ -112,10 +119,130 @@ export function CtrlPasteApp() {
   const [hubPanelOpen, setHubPanelOpen] = useState(false);
   const ceremonyTimers = useRef<number[]>([]);
   const deepLinkHandled = useRef(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  // The real canvas element — the camera viewport. All app-level camera moves
+  // must measure THIS, not window.inner*, or centering drifts on desktop where
+  // sidebars/header shrink the canvas well below the window size.
+  const worldViewportRef = useRef<HTMLElement | null>(null);
+  const viewportSize = useCallback(() => {
+    const rect = worldViewportRef.current?.getBoundingClientRect();
+    return { width: rect?.width || window.innerWidth, height: rect?.height || window.innerHeight };
+  }, []);
   const connection = useHubConnection();
+  const { identity, ready: identityReady, save: saveIdentity, reset: resetIdentity } = useIdentity();
+  const [editingIdentity, setEditingIdentity] = useState(false);
+  const greetedFor = useRef<string | null>(null);
+
+  // Whether to run the full welcome + tutorial. Persisted (UX flag only, no
+  // identity/PII) so onboarding is skippable after the first visit.
+  const [firstVisit, setFirstVisit] = useState(false);
+  useEffect(() => {
+    try { setFirstVisit(!window.localStorage.getItem("ctrlpaste:onboarded")); } catch { setFirstVisit(true); }
+  }, []);
+  const markOnboarded = useCallback(() => {
+    try { window.localStorage.setItem("ctrlpaste:onboarded", "1"); } catch { /* storage unavailable */ }
+    setFirstVisit(false);
+  }, []);
+
+  // Opt-in permanent account. Signed out = pure anonymous mode (the default).
+  const account = useAccount();
+  const [accountModalOpen, setAccountModalOpen] = useState(false);
+  const restoredAccount = useRef(false);
+
+  // A signed-in visitor gets their saved identity (and hub spot) back automatically.
+  // Hubs are ephemeral (TTL + in-memory routing, wiped on server restart), so the
+  // saved hubX/hubY only records WHERE the hub sits -- we must mint a fresh hub and
+  // re-host at that spot, otherwise the building renders "live" with no backing
+  // connection and the QR badge is stuck on "Connecting…" forever.
+  useEffect(() => {
+    if (!account.ready || !account.account || restoredAccount.current) return;
+    restoredAccount.current = true;
+    const saved = account.account;
+    if (saved.username) saveIdentity({ username: saved.username, avatar: saved.avatar ?? "🙂" });
+    if (typeof saved.hubX === "number" && typeof saved.hubY === "number") {
+      const spot = { x: saved.hubX, y: saved.hubY };
+      setOwnHubPosition(spot);
+      setCeremonyStage(5);
+      createHubRequest()
+        .then(created => connection.connect(created.code, "host", saved.username ?? "This device"))
+        .catch(() => {
+          // Backend unreachable: leave the hub spot placed but surface the failure
+          // rather than spinning on "Connecting…" indefinitely.
+          setToast("Couldn't restore your hub. Reload to try again.");
+          window.setTimeout(() => setToast(null), 3200);
+        });
+    }
+  }, [account.ready, account.account, saveIdentity, connection]);
+
+  // Signed in: persist identity edits and hub moves to the profile (debounced for drags).
+  const lastSavedProfile = useRef<string | null>(null);
+  useEffect(() => {
+    if (!account.account || !identity) return;
+    const snapshot = JSON.stringify({
+      username: identity.username,
+      avatar: identity.avatar,
+      hubX: ownHubPosition?.x ?? null,
+      hubY: ownHubPosition?.y ?? null,
+    });
+    if (snapshot === lastSavedProfile.current) return;
+    const timer = setTimeout(() => {
+      lastSavedProfile.current = snapshot;
+      account.saveProfile({
+        username: identity.username,
+        avatar: identity.avatar,
+        ...(ownHubPosition ? { hubX: ownHubPosition.x, hubY: ownHubPosition.y } : {}),
+      }).catch(() => {});
+    }, 600);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [account.account, identity, ownHubPosition]);
+
+  // Signed in: register this device and archive completed transfers (metadata only).
+  const recordedTransfers = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!account.account) return;
+    fetch("/api/account", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "device", label: navigator.userAgent.includes("Mobile") ? "Mobile browser" : "Desktop browser" }),
+    }).catch(() => {});
+  }, [account.account]);
+
+  // Derive only the NEW completions this render (not yet recorded).
+  const newCompletions = useMemo(() => {
+    if (!account.account) return [];
+    return connection.transfers.filter(t => t.status === "complete" && !t.historical && !recordedTransfers.current.has(t.id));
+  }, [account.account, connection.transfers]);
+
+  // Fire ONCE per new completion, not on every render.
+  useEffect(() => {
+    if (newCompletions.length === 0) return;
+    for (const t of newCompletions) {
+      recordedTransfers.current.add(t.id);
+      fetch("/api/account", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "record-transfer", id: t.id, kind: t.kind, fileName: t.fileName, mimeType: t.mimeType, byteSize: t.byteSize, direction: t.direction }),
+      }).catch(() => {});
+    }
+  }, [newCompletions]);
 
   const hasHub = ownHubPosition !== null;
   const isCreating = ceremonyStage > 0 && ceremonyStage < 5;
+
+  // Live world roster: announce our hub (once fully built) and see everyone else's.
+  const presenceHub = useMemo(
+    () =>
+      ownHubPosition && !isCreating
+        ? { position: ownHubPosition, name: identity?.username ?? "Someone", avatar: identity?.avatar ?? "🙂", hubCode: connection.hub?.code ?? null }
+        : null,
+    [ownHubPosition, isCreating, identity, connection.hub?.code],
+  );
+  const { peerHubs } = useWorldPresence(presenceHub);
+  const liveHubCount = peerHubs.length + (presenceHub ? 1 : 0);
+  // Peers in OUR hub session — the real endpoints for transfer packets.
+  const ownGroup = groupToken(connection.hub?.code);
+  const sameHubPeers = useMemo(() => (ownGroup ? peerHubs.filter(hub => hub.group === ownGroup) : []), [peerHubs, ownGroup]);
 
   const announce = useCallback((message: string) => {
     setToast(message);
@@ -125,9 +252,17 @@ export function CtrlPasteApp() {
   // Center the camera on a sensible starting area the first time we know the viewport size.
   useEffect(() => {
     if (initialized) return;
-    setCamera(cameraCenteredOn(HOME_POINT, window.innerWidth, window.innerHeight));
+    const { width, height } = viewportSize();
+    setCamera(clampCamera(cameraCenteredOn(HOME_POINT, width, height), width, height));
     setInitialized(true);
-  }, [initialized]);
+  }, [initialized, viewportSize]);
+
+  // Greet a returning visitor once per session, once their identity has loaded.
+  useEffect(() => {
+    if (!identity || greetedFor.current === identity.username) return;
+    greetedFor.current = identity.username;
+    announce(`Welcome back, ${identity.username} 👋`);
+  }, [identity, announce]);
 
   const clearCeremonyTimers = useCallback(() => {
     ceremonyTimers.current.forEach(id => window.clearTimeout(id));
@@ -170,27 +305,29 @@ export function CtrlPasteApp() {
   useEffect(() => () => clearCeremonyTimers(), [clearCeremonyTimers]);
 
   const goToWorldPoint = useCallback((point: WorldPoint, zoom?: number) => {
-    setCamera(current => cameraCenteredOn(point, window.innerWidth, window.innerHeight, zoom ?? current.zoom));
-  }, []);
+    const { width, height } = viewportSize();
+    setCamera(current => clampCamera(cameraCenteredOn(point, width, height, zoom ?? current.zoom), width, height));
+  }, [viewportSize]);
 
   const goToOwnHub = useCallback(() => {
     if (ownHubPosition) goToWorldPoint(ownHubPosition);
   }, [goToWorldPoint, ownHubPosition]);
 
   const handleZoom = useCallback((factor: number) => {
-    setCamera(current => zoomAt(current, { x: window.innerWidth / 2, y: window.innerHeight / 2 }, current.zoom * factor));
-  }, []);
+    const { width, height } = viewportSize();
+    setCamera(current => clampCamera(zoomAt(current, { x: width / 2, y: height / 2 }, current.zoom * factor), width, height));
+  }, [viewportSize]);
 
   const beginHostFlow = useCallback(
     (world: WorldPoint) => {
       startCeremony(world);
       createHubRequest()
-        .then(created => connection.connect(created.code, "host", "This device"))
+        .then(created => connection.connect(created.code, "host", identity?.username ?? "This device"))
         .catch(error => {
           announce(error instanceof Error ? error.message : "Couldn't reach the realtime backend. Check DATABASE_URL.");
         });
     },
-    [announce, connection, startCeremony],
+    [announce, connection, startCeremony, identity],
   );
 
   const beginJoinFlow = useCallback(
@@ -204,7 +341,7 @@ export function CtrlPasteApp() {
       setJoinError(null);
       try {
         await fetchHubRequest(code);
-        connection.connect(code, "guest", "This device");
+        connection.connect(code, "guest", identity?.username ?? "This device");
         setOwnHubPosition(HOME_POINT);
         setCeremonyStage(5);
         setDrawer(null);
@@ -217,7 +354,7 @@ export function CtrlPasteApp() {
         setJoining(false);
       }
     },
-    [announce, connection, goToWorldPoint],
+    [announce, connection, goToWorldPoint, identity],
   );
 
   // Support ?hub=CODE deep links so a scanned QR code joins automatically.
@@ -236,6 +373,29 @@ export function CtrlPasteApp() {
     },
     [connection],
   );
+
+  // Radial-menu "Paste Clipboard": pull an image/file from the async Clipboard API
+  // and send it. Text clipboard has no file payload, so we tell the user gently.
+  const pasteFromClipboard = useCallback(async () => {
+    if (!hasHub || connection.status !== "connected") {
+      announce("Create or join a hub before pasting.");
+      return;
+    }
+    try {
+      const items = (await navigator.clipboard?.read?.()) ?? [];
+      const files: File[] = [];
+      for (const item of items) {
+        const type = item.types.find(candidate => candidate !== "text/plain");
+        if (!type) continue;
+        const blob = await item.getType(type);
+        files.push(new File([blob], `pasted-${Date.now()}.${type.split("/")[1] ?? "bin"}`, { type }));
+      }
+      if (files.length) handleSendFiles(files);
+      else announce("Nothing to paste — copy an image or file first, then try again.");
+    } catch {
+      announce("Clipboard access was blocked. Use Ctrl/Cmd+V instead.");
+    }
+  }, [announce, connection.status, handleSendFiles, hasHub]);
 
   const handleRetryTransfer = useCallback(
     async (transferId: string) => {
@@ -288,6 +448,21 @@ export function CtrlPasteApp() {
         case "Create Hub Here":
           beginHostFlow(worldPoint);
           return;
+        case "Cancel":
+          return;
+        case "Join Existing Hub":
+          setDrawer("code");
+          return;
+        case "Send Files":
+          if (!hasHub || connection.status !== "connected") {
+            announce("Create or join a hub before sending files.");
+            return;
+          }
+          fileInputRef.current?.click();
+          return;
+        case "Paste Clipboard":
+          void pasteFromClipboard();
+          return;
         case "Move My Hub Here":
           startCeremony(worldPoint);
           return;
@@ -306,7 +481,7 @@ export function CtrlPasteApp() {
           setDrawer("code");
           return;
         case "Explore the World":
-          announce("Pan and zoom around — anonymous hubs are sharing nearby.");
+          announce("Pan and zoom around — every hub you see is a real person online right now.");
           return;
         case "What is this?":
           announce("CTRLPaste is a temporary world for moving files between your devices.");
@@ -320,7 +495,7 @@ export function CtrlPasteApp() {
           announce(`${action} is ready.`);
       }
     },
-    [announce, beginHostFlow, goToOwnHub, menu, ownHubPosition, startCeremony],
+    [announce, beginHostFlow, connection.status, goToOwnHub, hasHub, menu, ownHubPosition, pasteFromClipboard, startCeremony],
   );
 
   const handleEmptyGroundInteract = useCallback(
@@ -333,40 +508,91 @@ export function CtrlPasteApp() {
 
   const handleAnonymousHubClick = useCallback(
     (hubId: string) => {
-      const hub = ANONYMOUS_HUBS.find(item => item.id === hubId);
-      announce(`${hub?.name ?? "That hub"} is private — you can only watch it share.`);
+      const hub = peerHubs.find(item => item.id === hubId);
+      announce(`${hub?.name ?? "That hub"} is private — ask them for their code or QR to join.`);
     },
-    [announce],
+    [announce, peerHubs],
   );
 
   const radialContext = useMemo(() => {
-    if (!menu) return "no-hub" as const;
+    if (!menu) return "empty-space" as const;
     const nearOwn = ownHubPosition ? distance(menu.world, ownHubPosition) < HUB_PROXIMITY_RADIUS : false;
     return resolveRadialContext(hasHub, nearOwn);
   }, [hasHub, menu, ownHubPosition]);
 
   const ownHubForCanvas: OwnHub | null = ownHubPosition
-    ? { position: ownHubPosition, creating: isCreating, status: isCreating ? "Building your hub" : "Ready to share" }
+    ? { position: ownHubPosition, creating: isCreating, status: isCreating ? "Building your hub" : "Ready to share", avatar: identity?.avatar, name: identity?.username }
     : null;
 
-  const activities = useMemo(() => ["A nearby hub sent a picture", "A new hub connected", "A clipboard pulse arrived", "A demo hub is sharing"], []);
-
   return (
-    <div className="world-shell relative">
+    <MotionConfig reducedMotion="user">
+    <div className="world-shell relative lg:flex lg:h-dvh lg:flex-col">
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        className="sr-only"
+        onChange={event => {
+          const files = Array.from(event.target.files ?? []);
+          if (files.length) handleSendFiles(files);
+          event.target.value = "";
+        }}
+      />
       <header className="relative z-30 flex items-center justify-between px-4 py-4 sm:px-6 lg:px-8">
-        <CtrlPasteLogo />
+        <div className="flex items-center gap-3">
+          <CtrlPasteLogo />
+          {identity && (
+            <button
+              type="button"
+              onClick={() => setEditingIdentity(true)}
+              title="Change identity"
+              className="group glass-panel glass-sheen hover-lift focus-ring flex items-center gap-2 rounded-full py-1.5 pr-3 pl-1.5"
+            >
+              <span className="grid size-8 place-items-center rounded-full bg-white/70 text-lg transition-transform duration-200 group-hover:scale-110">{identity.avatar}</span>
+              <span className="max-w-[9rem] truncate text-sm font-semibold text-[#30255D]">{identity.username}</span>
+            </button>
+          )}
+        </div>
         <div className="glass-panel hidden items-center gap-7 rounded-[22px] px-6 py-3 lg:flex">
           <div className="flex items-center gap-3">
-            <span className="size-3 rounded-full bg-[#22C55E] shadow-[0_0_0_4px_rgba(34,197,94,.13)]" />
+            <span className="pulse-dot size-3 rounded-full bg-[#22C55E] shadow-[0_0_0_4px_rgba(34,197,94,.13)]" />
             <div>
               <p className="text-sm font-semibold text-[#1A1E28]">Live transfer world</p>
               <p className="text-xs text-[#6B7280]">Private sharing, no accounts</p>
             </div>
           </div>
           <div className="h-8 w-px bg-[#E5E7EB]" />
-          <p className="text-sm text-[#514779]"><strong className="text-lg text-[#1A1E28]">{ANONYMOUS_HUBS.length}</strong> hubs active</p>
+          <p className="text-sm text-[#514779]"><strong className="text-lg text-[#1A1E28]">{liveHubCount}</strong> {liveHubCount === 1 ? "hub" : "hubs"} online</p>
         </div>
         <div className="flex items-center gap-2">
+          {account.ready && (
+            account.account ? (
+              <button
+                type="button"
+                onClick={() => {
+                  const email = account.account?.email ?? "";
+                  account.logout().then(() => {
+                    restoredAccount.current = false;
+                    announce(`Signed out of ${email} — you're anonymous again.`);
+                  });
+                }}
+                title={`Signed in as ${account.account.email} — click to sign out`}
+                className="glass-panel hover-lift focus-ring hidden items-center gap-1.5 rounded-full px-3 py-2 text-xs font-semibold text-[#30255D] sm:flex"
+              >
+                <CloudUpload className="size-4 text-[#22C55E]" />
+                <span className="max-w-[8rem] truncate">{account.account.email}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setAccountModalOpen(true)}
+                title="Optional: save your name, hub and history"
+                className="glass-panel hover-lift focus-ring hidden items-center gap-1.5 rounded-full px-3 py-2 text-xs font-semibold text-[#5B3DE0] sm:flex"
+              >
+                <CloudUpload className="size-4" />Save my world
+              </button>
+            )
+          )}
           <WorldButton variant="soft" className="size-11 !min-h-0 !px-0" onClick={() => setSoundOn(current => !current)}>
             {soundOn ? <Volume2 className="size-5" /> : <VolumeX className="size-5" />}
             <span className="sr-only">Toggle sound</span>
@@ -378,9 +604,9 @@ export function CtrlPasteApp() {
         </div>
       </header>
 
-      <main className="relative z-10 grid gap-5 px-4 pb-5 sm:px-6 lg:grid-cols-[260px_minmax(0,1fr)_270px] lg:px-8">
-        <aside className="hidden space-y-4 lg:block">
-          <div className="glass-panel rounded-[26px] p-5">
+      <main className="relative z-10 grid gap-5 px-4 pb-5 sm:px-6 lg:min-h-0 lg:flex-1 lg:grid-cols-[260px_minmax(0,1fr)_270px] lg:grid-rows-[minmax(0,1fr)] lg:px-8">
+        <aside className="hidden space-y-4 lg:block lg:min-h-0 lg:overflow-y-auto">
+          <div className="glass-panel glass-sheen rounded-[26px] p-5">
             <div className="flex items-center gap-2 text-xs font-bold tracking-wide text-[#5B3DE0]"><Sparkles className="size-4" />QUICK START</div>
             <h1 className="mt-5 text-[22px] leading-7 font-bold tracking-[-.035em] text-[#1A1E28]">Your private transfer world.</h1>
             <p className="mt-3 text-sm leading-6 text-[#645980]">Create a temporary hub, then share files, images, and clipboard text instantly.</p>
@@ -402,8 +628,8 @@ export function CtrlPasteApp() {
             ].map(item => {
               const Icon = item.icon;
               return (
-                <button key={item.label} type="button" onClick={() => handleAction(item.action as RadialAction)} className="focus-ring flex h-11 w-full items-center gap-3 rounded-xl px-3 text-left text-sm font-medium text-[#30255D] transition-colors hover:bg-white/65">
-                  <Icon className="size-4 text-[#7C5CFF]" />
+                <button key={item.label} type="button" onClick={() => handleAction(item.action as RadialAction)} className="group focus-ring flex h-11 w-full items-center gap-3 rounded-xl px-3 text-left text-sm font-medium text-[#30255D] transition-colors hover:bg-white/65">
+                  <Icon className="size-4 text-[#7C5CFF] transition-transform duration-200 group-hover:translate-x-0.5 group-hover:scale-110" />
                   {item.label}
                 </button>
               );
@@ -411,11 +637,13 @@ export function CtrlPasteApp() {
           </nav>
         </aside>
 
-        <div className="relative">
+        <div className="relative min-h-0">
           <WorldCanvas
             camera={camera}
             onCameraChange={setCamera}
+            viewportRef={worldViewportRef}
             ownHub={ownHubForCanvas}
+            peerHubs={peerHubs}
             onEmptyGroundInteract={handleEmptyGroundInteract}
             onHubClick={handleAnonymousHubClick}
             onOwnHubClick={() => {
@@ -426,18 +654,23 @@ export function CtrlPasteApp() {
               goToOwnHub();
               setHubPanelOpen(true);
             }}
+            onOwnHubMove={isCreating ? undefined : setOwnHubPosition}
             onDropFiles={handleCanvasDrop}
             extraChildren={
-              ownHubPosition && (
-                <>
-                  <CeremonyOverlay stage={ceremonyStage} position={ownHubPosition} />
-                  {ceremonyStage >= 4 && (
-                    <div className="absolute z-40" style={{ left: ownHubPosition.x + 58, top: ownHubPosition.y + 20 }}>
-                      <QRBadge code={connection.hub?.code ?? null} />
-                    </div>
-                  )}
-                </>
-              )
+              <>
+                <HubConnections ownPoint={presenceHub?.position ?? null} ownGroup={ownGroup} peers={peerHubs} />
+                {ownHubPosition && (
+                  <>
+                    <CeremonyOverlay stage={ceremonyStage} position={ownHubPosition} />
+                    <TransferFlights transfers={connection.transfers} ownDeviceId={connection.deviceId} ownHub={ownHubPosition} peerHubs={sameHubPeers} />
+                    {ceremonyStage >= 4 && (
+                      <div className="absolute z-40" style={{ left: ownHubPosition.x + 58, top: ownHubPosition.y + 20 }}>
+                        <QRBadge code={connection.hub?.code ?? null} />
+                      </div>
+                    )}
+                  </>
+                )}
+              </>
             }
           />
           <div className="pointer-events-none absolute inset-4 z-20 flex items-end justify-end">
@@ -448,11 +681,11 @@ export function CtrlPasteApp() {
         </div>
 
         <aside className="hidden space-y-4 lg:block">
-          <div className="glass-panel rounded-[26px] p-5">
+          <div className="glass-panel glass-sheen rounded-[26px] p-5">
             <div className="flex items-center gap-2 text-xs font-bold tracking-wide text-[#5B3DE0]"><House className="size-4" />YOUR HUB</div>
             <h2 className="mt-3 text-center text-base font-bold text-[#1A1E28]">{hasHub ? "Your hub is live" : "No hub yet"}</h2>
             <p className="mt-1 text-center text-xs leading-5 text-[#645980]">
-              {connection.status === "connecting" ? "Connecting to the realtime hub\u2026" : hasHub ? "Scan or share the code to invite a device." : "Create a private place to start sharing."}
+              {connection.status === "connecting" ? <span className="shimmer-text font-semibold">Connecting to the realtime hub\u2026</span> : hasHub ? "Scan or share the code to invite a device." : "Create a private place to start sharing."}
             </p>
             <WorldButton className="mt-4 w-full" onClick={() => (hasHub ? setHubPanelOpen(true) : beginHostFlow(HOME_POINT))}>
               {hasHub ? <Send className="size-4" /> : <House className="size-4" />}
@@ -476,14 +709,22 @@ export function CtrlPasteApp() {
             </ol>
           </div>
           <div className="glass-panel rounded-[26px] p-5">
-            <p className="text-xs font-bold tracking-wide text-[#5B3DE0]">WORLD PULSES</p>
+            <p className="text-xs font-bold tracking-wide text-[#5B3DE0]">WORLD RIGHT NOW</p>
             <div className="mt-3 space-y-3">
-              {activities.map((activity, index) => (
-                <div key={activity} className="flex items-center gap-2 text-xs text-[#514779]">
-                  <span className="size-2 rounded-full" style={{ background: ["#7DFF9E", "#35E0FF", "#FF61D6", "#FFD166"][index] }} />
-                  {activity}
+              {liveHubCount === 0 && <p className="text-xs leading-5 text-[#645980]">The world is quiet — create a hub to light it up.</p>}
+              {presenceHub && (
+                <div className="flex items-center gap-2 text-xs text-[#514779]">
+                  <span className="size-2 rounded-full bg-[#7DFF9E]" />
+                  {identity?.username ?? "You"} (you) is online
+                </div>
+              )}
+              {peerHubs.slice(0, 6).map(hub => (
+                <div key={hub.id} className="flex items-center gap-2 text-xs text-[#514779]">
+                  <span className="size-2 rounded-full bg-[#35E0FF]" />
+                  {hub.avatar} {hub.name} is online
                 </div>
               ))}
+              {peerHubs.length > 6 && <p className="text-xs text-[#645980]">+{peerHubs.length - 6} more hubs online</p>}
             </div>
           </div>
         </aside>
@@ -566,10 +807,60 @@ export function CtrlPasteApp() {
             onSendFiles={handleSendFiles}
             onRetry={handleRetryTransfer}
             onCancel={connection.cancelTransfer}
+            onPause={connection.pauseTransfer}
+            onResume={connection.resumeTransfer}
             onDelete={connection.deleteTransfer}
           />
         )}
       </AnimatePresence>
+
+      <AnimatePresence>
+        {identityReady && account.ready && !(account.account?.username && !identity) && (!identity || editingIdentity) && (
+          <OnboardingModal
+            initial={identity}
+            firstVisit={firstVisit && !identity}
+            onCancel={identity ? () => setEditingIdentity(false) : undefined}
+            onReset={identity ? () => { resetIdentity(); setEditingIdentity(false); announce("Identity reset — introduce yourself again."); } : undefined}
+            onComplete={next => {
+              saveIdentity(next);
+              setEditingIdentity(false);
+              markOnboarded();
+            }}
+            onGoogleChoice={next => {
+              saveIdentity(next);
+              markOnboarded();
+              setAccountModalOpen(true);
+            }}
+          />
+        )}
+        {accountModalOpen && (
+          <AccountModal
+            identity={identity}
+            onClose={() => setAccountModalOpen(false)}
+            onEmail={async (authMode, email, password) => {
+              const user = authMode === "signup" ? await account.signupEmail(email, password, identity) : await account.loginEmail(email, password);
+              setAccountModalOpen(false);
+              if (user?.username && authMode === "login") saveIdentity({ username: user.username, avatar: user.avatar ?? "🙂" });
+              if (authMode === "login" && typeof user?.hubX === "number" && typeof user?.hubY === "number") {
+                setOwnHubPosition({ x: user.hubX, y: user.hubY });
+                setCeremonyStage(5);
+              }
+              announce(authMode === "signup" ? "Account created — your world is now saved. ☁️" : "Welcome back — your world is restored. ☁️");
+            }}
+            onGoogle={async credential => {
+              const user = await account.loginGoogle(credential, identity);
+              setAccountModalOpen(false);
+              if (user?.username && !identity) saveIdentity({ username: user.username, avatar: user.avatar ?? "🙂" });
+              if (typeof user?.hubX === "number" && typeof user?.hubY === "number" && !ownHubPosition) {
+                setOwnHubPosition({ x: user.hubX, y: user.hubY });
+                setCeremonyStage(5);
+              }
+              announce("Signed in with Google — your world is now saved. ☁️");
+            }}
+          />
+        )}
+      </AnimatePresence>
     </div>
+    </MotionConfig>
   );
 }
