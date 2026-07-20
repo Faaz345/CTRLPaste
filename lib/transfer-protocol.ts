@@ -15,10 +15,12 @@
  * per-socket buffering, large enough to keep framing overhead negligible. */
 export const DEFAULT_CHUNK_BYTES = 256 * 1024;
 
-/** Hard ceiling on a single transfer's declared size. Memory use no longer
- * scales with this (bytes are streamed, never buffered whole), so this is
- * only a sanity guard against runaway/malicious byteSize values. */
-export const MAX_TRANSFER_BYTES = 20 * 1024 * 1024 * 1024; // 20 GB
+/** Beta transfer ceiling. Every chunk is relayed through the server, so each
+ * transfer burns real egress bandwidth (~$0.05/GB) — a low cap keeps beta
+ * hosting cost bounded, not memory (bytes are streamed, never buffered whole).
+ * Raise it (and server.js's copy) once transfers go peer-to-peer or the
+ * hosting budget grows. */
+export const MAX_TRANSFER_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB (beta)
 
 export type ChunkHeader = {
   type: "chunk";

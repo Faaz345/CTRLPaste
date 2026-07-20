@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, MotionConfig, motion } from "framer-motion";
 import QRCode from "qrcode";
-import { Clipboard, CloudUpload, FolderUp, Grid3X3, HeartHandshake, House, Keyboard, MoreHorizontal, QrCode, Send, Sparkles, Volume2, VolumeX } from "lucide-react";
+import { Clipboard, CloudUpload, FolderUp, Grid3X3, Heart, HeartHandshake, House, Keyboard, MoreHorizontal, QrCode, Send, Sparkles, Volume2, VolumeX } from "lucide-react";
 import { CtrlPasteLogo, CtrlPasteMark } from "@/components/ctrlpaste/logo";
 import { WorldButton } from "@/components/ctrlpaste/world-button";
 import { WorldCanvas, ZoomCompass, type OwnHub } from "@/components/ctrlpaste/world-canvas";
@@ -17,22 +17,33 @@ import { cn } from "@/lib/utils";
 import { createHubRequest, fetchHubRequest } from "@/lib/hub-client";
 import { normalizeHubCode } from "@/lib/codes";
 import { useHubConnection } from "@/lib/use-hub-connection";
+import { MAX_TRANSFER_BYTES } from "@/lib/transfer-protocol";
 import { useIdentity } from "@/lib/identity";
 import { useAccount } from "@/lib/use-account";
 import { AccountModal } from "@/components/ctrlpaste/account-modal";
 import { OnboardingModal } from "@/components/ctrlpaste/onboarding-modal";
 
-type Drawer = "qr" | "code" | null;
+type Drawer = "qr" | "code" | "support" | null;
 
 /** Ceremony stages: 0 idle · 1 ripple · 2 scaffold · 3 rise · 4 flag/windows · 5 complete. */
 const CEREMONY_TIMINGS = [150, 500, 900, 1150, 1400];
 const HOME_POINT: WorldPoint = { x: WORLD_WIDTH / 2 - 100, y: WORLD_HEIGHT / 2 };
 
-function playChord(frequencies: number[]) {
-  if (typeof window === "undefined") return;
+// A single shared AudioContext, created lazily on first sound. Reusing one context
+// keeps click feedback cheap and avoids the browser's concurrent-context limit.
+let sharedAudioContext: AudioContext | null = null;
+function getAudioContext(): AudioContext | null {
+  if (typeof window === "undefined") return null;
   const AudioContextConstructor = window.AudioContext || (window as typeof window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-  if (!AudioContextConstructor) return;
-  const audio = new AudioContextConstructor();
+  if (!AudioContextConstructor) return null;
+  if (!sharedAudioContext) sharedAudioContext = new AudioContextConstructor();
+  if (sharedAudioContext.state === "suspended") void sharedAudioContext.resume();
+  return sharedAudioContext;
+}
+
+function playChord(frequencies: number[]) {
+  const audio = getAudioContext();
+  if (!audio) return;
   frequencies.forEach((frequency, index) => {
     const oscillator = audio.createOscillator();
     const gain = audio.createGain();
@@ -45,6 +56,59 @@ function playChord(frequencies: number[]) {
     oscillator.start(audio.currentTime + index * 0.08);
     oscillator.stop(audio.currentTime + index * 0.08 + 0.2);
   });
+}
+
+// Primitive single-note blip used to build every UI sound.
+function playTone(
+  frequency: number,
+  { type = "triangle", peak = 0.045, duration = 0.1, delay = 0 }: { type?: OscillatorType; peak?: number; duration?: number; delay?: number } = {},
+) {
+  const audio = getAudioContext();
+  if (!audio) return;
+  const start = audio.currentTime + delay;
+  const oscillator = audio.createOscillator();
+  const gain = audio.createGain();
+  oscillator.frequency.value = frequency;
+  oscillator.type = type;
+  gain.gain.setValueAtTime(0.0001, start);
+  gain.gain.exponentialRampToValueAtTime(peak, start + 0.008);
+  gain.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+  oscillator.connect(gain).connect(audio.destination);
+  oscillator.start(start);
+  oscillator.stop(start + duration + 0.02);
+}
+
+// A short C-major-pentatonic scale so distinct buttons ring out on distinct notes.
+const CLICK_SCALE = [523.25, 587.33, 659.25, 783.99, 880.0, 987.77];
+
+// Stable hash of a label → a repeatable note, so each button always sounds the same
+// but different buttons sound different.
+function hashLabel(label: string): number {
+  let hash = 0;
+  for (let i = 0; i < label.length; i += 1) hash = (hash * 31 + label.charCodeAt(i)) >>> 0;
+  return hash;
+}
+
+// Site-wide UI press sound — varies by which control was pressed.
+function playButtonSound(label: string) {
+  const key = label.toLowerCase();
+  // A few controls get their own signature sound.
+  if (key.includes("support") || key.includes("donat")) {
+    playTone(659.25, { peak: 0.04 });
+    playTone(987.77, { peak: 0.04, delay: 0.07 });
+    return;
+  }
+  if (key.includes("end session") || key.includes("dissolve")) {
+    playTone(196, { type: "sine", peak: 0.05, duration: 0.22 });
+    return;
+  }
+  if (key.includes("set up hub") || key.includes("create hub")) {
+    playTone(523.25, { peak: 0.05 });
+    playTone(783.99, { peak: 0.05, delay: 0.06 });
+    return;
+  }
+  const frequency = CLICK_SCALE[hashLabel(label || "click") % CLICK_SCALE.length];
+  playTone(frequency, { type: "triangle", peak: 0.045, duration: 0.11 });
 }
 
 /** Renders a real scannable QR code for a hub join URL. Falls back to a soft placeholder while the hub is still being created. */
@@ -263,6 +327,26 @@ export function CtrlPasteApp() {
     greetedFor.current = identity.username;
     announce(`Welcome back, ${identity.username} 👋`);
   }, [identity, announce]);
+
+  // Site-wide UI click sound: one capture-phase listener plays a short tone when any
+  // button, link, or interactive control is pressed. The tone varies per control so
+  // different buttons sound different. Respects the sound toggle.
+  useEffect(() => {
+    if (!soundOn) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Element | null;
+      const control = target?.closest('button, a, [role="button"], input[type="file"], label');
+      if (!control) return;
+      const label =
+        control.getAttribute("aria-label") ||
+        control.getAttribute("title") ||
+        control.textContent?.trim() ||
+        "click";
+      playButtonSound(label);
+    };
+    window.addEventListener("pointerdown", handlePointerDown, true);
+    return () => window.removeEventListener("pointerdown", handlePointerDown, true);
+  }, [soundOn]);
 
   const clearCeremonyTimers = useCallback(() => {
     ceremonyTimers.current.forEach(id => window.clearTimeout(id));
@@ -498,12 +582,15 @@ export function CtrlPasteApp() {
     [announce, beginHostFlow, connection.status, goToOwnHub, hasHub, menu, ownHubPosition, pasteFromClipboard, startCeremony],
   );
 
-  const handleEmptyGroundInteract = useCallback(
-    (screenPoint: { x: number; y: number }) => {
-      const world = screenToWorld(screenPoint, camera);
-      setMenu({ screen: screenPoint, world });
+  const handleOpenRadialMenu = useCallback(
+    (payload: { screen: { x: number; y: number }; clientX: number; clientY: number }) => {
+      // `screen` is canvas-relative (used to resolve the world point); `clientX/Y` are
+      // window coordinates (used to place the fixed-position menu right under the cursor).
+      const world = screenToWorld(payload.screen, camera);
+      setMenu({ screen: { x: payload.clientX, y: payload.clientY }, world });
+      if (soundOn) playChord([440, 587.33, 880]);
     },
-    [camera],
+    [camera, soundOn],
   );
 
   const handleAnonymousHubClick = useCallback(
@@ -560,9 +647,24 @@ export function CtrlPasteApp() {
               <p className="text-sm font-semibold text-[#1A1E28]">Live transfer world</p>
               <p className="text-xs text-[#6B7280]">Private sharing, no accounts</p>
             </div>
+            <span
+              title="CTRLPaste is actively improving. Your feedback helps shape future releases."
+              className="glass-sheen ml-1 inline-flex cursor-default items-center gap-1 rounded-full border border-[#DCD2FF] bg-white/60 px-2.5 py-1 text-xs font-bold text-[#5B3DE0] shadow-[0_4px_12px_rgba(124,92,255,.12)]"
+            >
+              🧪 Public Beta
+            </span>
           </div>
           <div className="h-8 w-px bg-[#E5E7EB]" />
           <p className="text-sm text-[#514779]"><strong className="text-lg text-[#1A1E28]">{liveHubCount}</strong> {liveHubCount === 1 ? "hub" : "hubs"} online</p>
+          <button
+            type="button"
+            onClick={() => setDrawer("support")}
+            title="Support CTRLPaste"
+            className="hover-lift focus-ring group inline-flex items-center gap-1.5 rounded-full border border-[#F3C6E4] bg-[linear-gradient(135deg,#FFF0FA,#F5EEFF)] px-3 py-1.5 text-xs font-bold text-[#C2379B] transition-colors"
+          >
+            <Heart className="size-3.5 fill-[#FF61D6] text-[#FF61D6] transition-transform duration-200 group-hover:scale-110" />
+            Support
+          </button>
         </div>
         <div className="flex items-center gap-2">
           {account.ready && (
@@ -597,7 +699,7 @@ export function CtrlPasteApp() {
             {soundOn ? <Volume2 className="size-5" /> : <VolumeX className="size-5" />}
             <span className="sr-only">Toggle sound</span>
           </WorldButton>
-          <WorldButton variant="soft" className="size-11 !min-h-0 !px-0" onClick={() => announce("Click or tap an empty part of the world to open actions.")}>
+          <WorldButton variant="soft" className="size-11 !min-h-0 !px-0" onClick={() => announce("Right-click (or tap) an empty part of the world to open actions.")}>
             <MoreHorizontal className="size-5" />
             <span className="sr-only">Help</span>
           </WorldButton>
@@ -635,6 +737,10 @@ export function CtrlPasteApp() {
               );
             })}
           </nav>
+          <button type="button" onClick={() => setDrawer("support")} title="Support to unlock higher limits" className="glass-panel hover-lift focus-ring flex w-full items-center justify-between gap-2 rounded-2xl px-3.5 py-2.5 text-left">
+            <span className="text-xs leading-4 text-[#645980]">Beta limit <span className="font-semibold text-[#5B3DE0]">{Math.round(MAX_TRANSFER_BYTES / (1024 * 1024 * 1024))} GB</span>/file</span>
+            <span className="inline-flex items-center gap-1 text-xs font-bold text-[#C2379B]"><Heart className="size-3.5" />Support</span>
+          </button>
         </aside>
 
         <div className="relative min-h-0">
@@ -644,7 +750,7 @@ export function CtrlPasteApp() {
             viewportRef={worldViewportRef}
             ownHub={ownHubForCanvas}
             peerHubs={peerHubs}
-            onEmptyGroundInteract={handleEmptyGroundInteract}
+            onOpenRadialMenu={handleOpenRadialMenu}
             onHubClick={handleAnonymousHubClick}
             onOwnHubClick={() => {
               if (isCreating) {
@@ -687,10 +793,15 @@ export function CtrlPasteApp() {
             <p className="mt-1 text-center text-xs leading-5 text-[#645980]">
               {connection.status === "connecting" ? <span className="shimmer-text font-semibold">Connecting to the realtime hub\u2026</span> : hasHub ? "Scan or share the code to invite a device." : "Create a private place to start sharing."}
             </p>
-            <WorldButton className="mt-4 w-full" onClick={() => (hasHub ? setHubPanelOpen(true) : beginHostFlow(HOME_POINT))}>
-              {hasHub ? <Send className="size-4" /> : <House className="size-4" />}
-              {hasHub ? "Open hub panel" : "Create hub"}
-            </WorldButton>
+            {hasHub ? (
+              <WorldButton className="mt-4 w-full" onClick={() => { goToOwnHub(); setHubPanelOpen(true); }}>
+                <Send className="size-4" />See your hub
+              </WorldButton>
+            ) : (
+              <p className="mt-4 rounded-2xl bg-white/45 px-3 py-2.5 text-center text-xs leading-5 text-[#645980]">
+                Use <span className="font-semibold text-[#5B3DE0]">Set up hub here</span> on the left, or right-click the world to create one.
+              </p>
+            )}
             {hasHub && (
               <WorldButton variant="soft" className="mt-2 w-full" onClick={() => setDrawer("qr")}>
                 <QrCode className="size-4" />Show QR
@@ -730,6 +841,13 @@ export function CtrlPasteApp() {
         </aside>
       </main>
 
+      <footer className="relative z-10 flex flex-wrap items-center justify-center gap-x-2 gap-y-0.5 px-4 pb-[76px] text-center sm:px-6 lg:px-8 lg:pb-3">
+        <p className="text-xs font-medium text-[#6B7280]">🧪 CTRLPaste Public Beta — Help us improve by reporting bugs and sharing feedback.</p>
+        <button type="button" onClick={() => setDrawer("support")} className="focus-ring inline-flex items-center gap-1 rounded-full text-xs font-bold text-[#C2379B] hover:text-[#FF61D6]">
+          <Heart className="size-3 fill-[#FF61D6] text-[#FF61D6]" />Support
+        </button>
+      </footer>
+
       <div className="pointer-events-none fixed right-4 bottom-4 left-4 z-20 flex justify-center lg:hidden">
         <div className="glass-panel pointer-events-auto flex w-full max-w-md items-center justify-around rounded-[22px] p-2">
           <WorldButton className="!min-h-10 flex-1 !rounded-[14px] !px-2 text-xs" onClick={() => (hasHub ? setHubPanelOpen(true) : beginHostFlow(HOME_POINT))}>
@@ -767,6 +885,35 @@ export function CtrlPasteApp() {
                   </div>
                   <p className="mt-4 text-lg font-bold tracking-[.14em] text-[#30255D]">{connection.hub?.code ?? "—"}</p>
                   <p className="mt-2 text-sm text-[#645980]">A temporary code keeps this sharing session private.</p>
+                </>
+              ) : drawer === "support" ? (
+                <>
+                  <div className="mx-auto grid size-12 place-items-center rounded-2xl bg-[linear-gradient(135deg,#FFF0FA,#F5EEFF)]">
+                    <Heart className="size-6 fill-[#FF61D6] text-[#FF61D6]" />
+                  </div>
+                  <h2 className="mt-4 text-xl font-bold text-[#1A1E28]">Support CTRLPaste</h2>
+                  <p className="mt-2 text-sm font-semibold text-[#5B3DE0]">Built by one developer. Free forever. No ads. No subscriptions.</p>
+                  <p className="mt-3 text-left text-sm leading-6 text-[#645980]">
+                    CTRLPaste is built and maintained by a single independent developer. If it has saved you time or made sharing files easier, consider supporting future development. Your support helps pay for server hosting, new features, AI development, infrastructure, and keeping CTRLPaste free for everyone. Every contribution helps ❤️.
+                  </p>
+                  <div className="mt-5 space-y-2.5">
+                    <a
+                      href="https://rzp.io/rzp/xV3GRYq2"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="focus-ring inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-[16px] border border-[#6844F0] bg-[linear-gradient(135deg,#9A7BFF,#7047F4)] px-4 text-sm font-semibold text-white shadow-[0_8px_0_#5134B7,0_13px_22px_rgba(91,57,208,.28)] transition-[transform,box-shadow] duration-200 hover:-translate-y-0.5 hover:shadow-[0_10px_0_#5134B7,0_16px_25px_rgba(91,57,208,.3)] active:translate-y-1 active:shadow-[0_3px_0_#5134B7]"
+                    >
+                      🇮🇳 Support with UPI
+                    </a>
+                    <a
+                      href="https://ko-fi.com/s/c64efd4457"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="focus-ring inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-[16px] border border-white/80 bg-white/68 px-4 text-sm font-semibold text-[#30255D] shadow-[0_7px_16px_rgba(74,56,130,.12)] transition-[transform,box-shadow,background-color] duration-200 hover:bg-white"
+                    >
+                      🌍 Support Internationally
+                    </a>
+                  </div>
                 </>
               ) : (
                 <form

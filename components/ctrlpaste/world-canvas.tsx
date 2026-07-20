@@ -33,7 +33,7 @@ export function WorldCanvas({
   onCameraChange,
   ownHub,
   peerHubs = [],
-  onEmptyGroundInteract,
+  onOpenRadialMenu,
   onHubClick,
   onOwnHubClick,
   onOwnHubMove,
@@ -47,7 +47,8 @@ export function WorldCanvas({
   ownHub: OwnHub | null;
   /** Real connected sessions' hubs, live from the websocket world roster. */
   peerHubs?: WorldHub[];
-  onEmptyGroundInteract: (screenPoint: ScreenPoint) => void;
+  /** Opens the radial menu. `screen` is canvas-relative (for world resolution); clientX/Y are window coords (for placement under the cursor). */
+  onOpenRadialMenu: (payload: { screen: ScreenPoint; clientX: number; clientY: number }) => void;
   onHubClick: (hubId: string) => void;
   onOwnHubClick: () => void;
   /** Called continuously while the user drags their own hub to a new spot. */
@@ -66,7 +67,7 @@ export function WorldCanvas({
   });
   const [isPanning, setIsPanning] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
-  const dragState = useRef<{ pointerId: number; startX: number; startY: number; startCamera: Camera; moved: boolean } | null>(null);
+  const dragState = useRef<{ pointerId: number; pointerType: string; startX: number; startY: number; startCamera: Camera; moved: boolean } | null>(null);
   const hubDragState = useRef<{ pointerId: number; startX: number; startY: number; moved: boolean } | null>(null);
   const pinchState = useRef<{ pointers: Map<number, ScreenPoint>; startDistance: number; startCamera: Camera } | null>(null);
 
@@ -86,6 +87,9 @@ export function WorldCanvas({
 
   const handlePointerDown = useCallback(
     (event: React.PointerEvent<HTMLElement>) => {
+      // Right mouse button is reserved for the radial menu (handled in onContextMenu);
+      // never start a pan or hub-drag with it.
+      if (event.button === 2) return;
       const target = event.target as HTMLElement;
       const point = getRelativePoint(event.clientX, event.clientY);
       // Grabbing your own hub starts a hub drag instead of a camera pan.
@@ -95,7 +99,7 @@ export function WorldCanvas({
         return;
       }
       if (target.closest("[data-world-interactive]")) return;
-      dragState.current = { pointerId: event.pointerId, startX: point.x, startY: point.y, startCamera: camera, moved: false };
+      dragState.current = { pointerId: event.pointerId, pointerType: event.pointerType, startX: point.x, startY: point.y, startCamera: camera, moved: false };
       (event.target as HTMLElement).setPointerCapture?.(event.pointerId);
     },
     [camera, getRelativePoint, onOwnHubMove],
@@ -145,14 +149,17 @@ export function WorldCanvas({
       const drag = dragState.current;
       if (!drag || drag.pointerId !== event.pointerId) return;
       const wasClick = !drag.moved;
+      const pointerType = drag.pointerType;
       dragState.current = null;
       setIsPanning(false);
-      if (wasClick) {
+      // Mouse: left-click only pans — the radial menu is opened with right-click
+      // (see onContextMenu). Touch/pen have no right-click, so a tap opens the menu.
+      if (wasClick && pointerType !== "mouse") {
         const point = getRelativePoint(event.clientX, event.clientY);
-        onEmptyGroundInteract(point);
+        onOpenRadialMenu({ screen: point, clientX: event.clientX, clientY: event.clientY });
       }
     },
-    [getRelativePoint, onEmptyGroundInteract],
+    [getRelativePoint, onOpenRadialMenu],
   );
   const suppressHubClick = useRef(false);
 
@@ -243,7 +250,7 @@ export function WorldCanvas({
     <section
       ref={viewportRef}
       role="application"
-      aria-label="Interactive transfer world. Drag to pan, scroll to zoom, click empty ground for actions."
+      aria-label="Interactive transfer world. Drag to pan, scroll to zoom, right-click empty ground for actions."
       className={cn("world-viewport relative min-h-[570px] overflow-hidden rounded-[28px] border border-white/75 shadow-[0_26px_65px_rgba(98,77,168,.16)] sm:min-h-[640px] lg:h-full lg:min-h-[480px]", isPanning && "is-panning", className)}
       onPointerDown={event => {
         handlePointerDown(event);
@@ -263,6 +270,15 @@ export function WorldCanvas({
         onTouchPointerUp(event);
       }}
       onWheel={handleWheel}
+      onContextMenu={event => {
+        // Right-click anywhere on open ground opens the radial menu, centered on the cursor.
+        // Suppress the default browser menu. Ignore right-clicks on interactive world items.
+        event.preventDefault();
+        const target = event.target as HTMLElement;
+        if (target.closest("[data-world-interactive]")) return;
+        const point = getRelativePoint(event.clientX, event.clientY);
+        onOpenRadialMenu({ screen: point, clientX: event.clientX, clientY: event.clientY });
+      }}
       onDragOver={event => {
         if (!onDropFiles) return;
         event.preventDefault();
@@ -364,7 +380,7 @@ export function WorldCanvas({
             className="glass-panel mascot-trigger flex items-center gap-2.5 rounded-full px-4 py-2 text-center shadow-sm"
           >
             <motion.span animate={{ scale: [1, 1.2, 1] }} transition={{ duration: 1.6, repeat: Infinity }} className="mascot-react grid size-6 shrink-0 place-items-center rounded-full bg-[#EDE9FF] text-[#5B3DE0]"><Hand className="size-3.5" /></motion.span>
-            <p className="text-xs font-semibold text-[#30255D] sm:text-sm">Tap anywhere to build your first hub.</p>
+            <p className="text-xs font-semibold text-[#30255D] sm:text-sm">Right-click the world (or tap) for hub actions.</p>
           </motion.div>
         </div>
       )}

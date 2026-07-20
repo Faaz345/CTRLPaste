@@ -241,10 +241,11 @@ function handleWorldRetract(socket) {
   }
 }
 
-// Keep in sync with lib/transfer-protocol.ts's MAX_TRANSFER_BYTES. Files are
-// streamed chunk-by-chunk and never buffered whole in this relay, so this is
-// only a sanity ceiling on the declared size, not a memory constraint.
-const MAX_TRANSFER_BYTES = 20 * 1024 * 1024 * 1024;
+// Keep in sync with lib/transfer-protocol.ts's MAX_TRANSFER_BYTES. Every chunk
+// is relayed through this server, so each transfer burns real egress bandwidth;
+// the low beta cap bounds hosting cost, not memory (bytes are streamed, never
+// buffered whole here).
+const MAX_TRANSFER_BYTES = 2 * 1024 * 1024 * 1024;
 
 function broadcastPresence(hubId) {
   const connections = hubConnections.get(hubId);

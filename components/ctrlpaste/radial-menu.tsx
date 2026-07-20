@@ -88,6 +88,16 @@ export function RadialMenu({
   const [selected, setSelected] = useState(0);
   const rootRef = useRef<HTMLDivElement>(null);
 
+  // The menu is a 258px circle centered on `position`. Keep it fully on-screen by
+  // nudging the center inward when the cursor is near a viewport edge.
+  const RADIUS = 129;
+  const MARGIN = 8;
+  const center = useMemo(() => {
+    if (typeof window === "undefined") return position;
+    const clamp = (value: number, max: number) => Math.min(Math.max(value, RADIUS + MARGIN), max - RADIUS - MARGIN);
+    return { x: clamp(position.x, window.innerWidth), y: clamp(position.y, window.innerHeight) };
+  }, [position]);
+
   useEffect(() => {
     rootRef.current?.focus();
   }, []);
@@ -127,10 +137,10 @@ export function RadialMenu({
         onPointerDown={event => event.stopPropagation()}
         initial={{ scale: 0.55, opacity: 0 }}
         animate={{ scale: 1, opacity: 1 }}
-        exit={{ scale: 0.6, opacity: 0 }}
+        exit={{ scale: 0.55, opacity: 0 }}
         transition={{ type: "spring", stiffness: 520, damping: 30 }}
         className="pointer-events-auto absolute grid size-[258px] place-items-center rounded-full border border-white/80 bg-white/35 shadow-[0_18px_55px_rgba(88,62,185,.25)] backdrop-blur-xl outline-none"
-        style={{ left: position.x - 129, top: position.y - 129 }}
+        style={{ left: center.x - 129, top: center.y - 129 }}
       >
         <span className="grid size-[72px] place-items-center rounded-full border border-white/80 bg-white/85 text-center text-[10px] leading-3 font-semibold text-[#514779] shadow-sm">
           {petals[selected].label}
@@ -151,6 +161,7 @@ export function RadialMenu({
               onClick={() => onAction(petal.label)}
               initial={{ x: 0, y: 0, scale: 0.2, opacity: 0 }}
               animate={{ x, y, scale: isSelected ? 1.1 : 1, opacity: 1 }}
+              exit={{ x: 0, y: 0, scale: 0.2, opacity: 0 }}
               transition={{ type: "spring", stiffness: 480, damping: 24, delay: index * 0.035 }}
               whileTap={{ scale: 0.9 }}
               className={cn(
