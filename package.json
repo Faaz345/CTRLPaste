@@ -12,6 +12,7 @@
     "cf:deploy": "npm run cf:build && wrangler deploy"
   },
   "dependencies": {
+    "@neondatabase/serverless": "^1.1.0",
     "@radix-ui/react-dialog": "^1.1.6",
     "@radix-ui/react-dropdown-menu": "^2.1.6",
     "@react-three/drei": "^10.7.7",
@@ -33,6 +34,7 @@
     "ws": "^8.21.0"
   },
   "devDependencies": {
+    "@opennextjs/cloudflare": "^0.4.6",
     "@tailwindcss/postcss": "^4.0.0",
     "@types/node": "^22.10.2",
     "@types/pg": "^8.20.0",
@@ -42,7 +44,6 @@
     "@types/ws": "^8.18.1",
     "eslint": "9.39.5",
     "eslint-config-next": "16.2.10",
-    "@opennextjs/cloudflare": "^0.4.6",
     "postcss": "^8.4.49",
     "tailwindcss": "^4.0.0",
     "typescript": "^5.7.2",

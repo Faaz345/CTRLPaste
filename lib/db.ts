@@ -1,32 +1,24 @@
-import { Pool } from "pg";
+import { neon } from "@neondatabase/serverless";
 import fs from "node:fs";
 import path from "node:path";
 
+// @neondatabase/serverless provides a serverless PostgreSQL client for Cloudflare Workers
+// It uses HTTP-based connections instead of persistent TCP, making it Workers-compatible
+
 declare global {
   // eslint-disable-next-line no-var
-  var __ctrlpastePool: Pool | undefined;
+  var __ctrlpasteNeon: ReturnType<typeof neon> | undefined;
 }
 
-/** Lazily-created singleton pool so hot-reload in dev doesn't leak connections. */
-export function getPool(): Pool {
+/** Lazily-created singleton client so hot-reload in dev doesn't recreate. */
+export function getNeon() {
   if (!process.env.DATABASE_URL) {
     throw new Error("DATABASE_URL is not set. Add it to .env.local (see .env.example).");
   }
-  if (!global.__ctrlpastePool) {
-    global.__ctrlpastePool = new Pool({
-      connectionString: process.env.DATABASE_URL,
-      ssl: { rejectUnauthorized: false },
-      max: 5,
-      // Don't let a slow/hung query pin a connection or a request forever.
-      statement_timeout: 10_000,
-      connectionTimeoutMillis: 10_000,
-      idleTimeoutMillis: 30_000,
-    });
-    // A pool 'error' on an idle client (e.g. Neon closing a cold connection)
-    // is emitted on the pool itself; without a listener it crashes the process.
-    global.__ctrlpastePool.on("error", err => console.error("pg pool error:", err.message));
+  if (!global.__ctrlpasteNeon) {
+    global.__ctrlpasteNeon = neon(process.env.DATABASE_URL);
   }
-  return global.__ctrlpastePool;
+  return global.__ctrlpasteNeon;
 }
 
 let bootstrapped = false;
@@ -34,10 +26,8 @@ let bootstrapped = false;
 /** Ensures the schema exists. Safe to call repeatedly (idempotent DDL). */
 export async function ensureSchema(): Promise<void> {
   if (bootstrapped) return;
-  const pool = getPool();
-  const schemaPath = path.join(process.cwd(), "db", "schema.sql");
-  const sql = fs.readFileSync(schemaPath, "utf8");
-  await pool.query(sql);
+  const sql = fs.readFileSync(path.join(process.cwd(), "db", "schema.sql"), "utf8");
+  await getNeon().query(sql);
   bootstrapped = true;
 }
 
@@ -61,51 +51,46 @@ export type TransferRow = {
 
 export async function createHub(id: string, code: string): Promise<HubRow> {
   await ensureSchema();
-  const pool = getPool();
   const expiresAt = new Date(Date.now() + HUB_TTL_MS);
-  const result = await pool.query<HubRow>(
+  const rows: any = await getNeon().query(
     `insert into hubs (id, code, expires_at) values ($1, $2, $3) returning *`,
     [id, code, expiresAt],
   );
-  return result.rows[0];
+  return Array.isArray(rows) ? rows[0] : rows as HubRow;
 }
 
 export async function getHubByCode(code: string): Promise<HubRow | null> {
   await ensureSchema();
-  const pool = getPool();
-  const result = await pool.query<HubRow>(
+  const rows: any = await getNeon().query(
     `select * from hubs where code = $1 and status = 'active' and expires_at > now()`,
     [code],
   );
-  return result.rows[0] ?? null;
+  const row = Array.isArray(rows) ? rows[0] : rows;
+  return (row as HubRow) ?? null;
 }
 
 export async function extendHubExpiry(hubId: string): Promise<void> {
-  const pool = getPool();
-  await pool.query(`update hubs set expires_at = now() + interval '60 minutes' where id = $1`, [hubId]);
+  await getNeon().query(`update hubs set expires_at = now() + interval '60 minutes' where id = $1`, [hubId]);
 }
 
 export async function listDevices(hubId: string): Promise<DeviceRow[]> {
-  const pool = getPool();
-  const result = await pool.query<DeviceRow>(`select * from devices where hub_id = $1 order by joined_at asc`, [hubId]);
-  return result.rows;
+  const rows: any = await getNeon().query(`select * from devices where hub_id = $1 order by joined_at asc`, [hubId]);
+  return Array.isArray(rows) ? rows : [rows as DeviceRow];
 }
 
 export async function upsertDevice(id: string, hubId: string, label: string, role: "host" | "guest"): Promise<DeviceRow> {
-  const pool = getPool();
-  const result = await pool.query<DeviceRow>(
+  const rows: any = await getNeon().query(
     `insert into devices (id, hub_id, label, role, connected, last_seen_at)
      values ($1, $2, $3, $4, true, now())
      on conflict (id) do update set connected = true, last_seen_at = now(), label = excluded.label
      returning *`,
     [id, hubId, label, role],
   );
-  return result.rows[0];
+  return Array.isArray(rows) ? rows[0] : rows as DeviceRow;
 }
 
 export async function markDeviceConnection(deviceId: string, connected: boolean): Promise<void> {
-  const pool = getPool();
-  await pool.query(`update devices set connected = $2, last_seen_at = now() where id = $1`, [deviceId, connected]);
+  await getNeon().query(`update devices set connected = $2, last_seen_at = now() where id = $1`, [deviceId, connected]);
 }
 
 export async function insertTransfer(row: {
@@ -119,41 +104,35 @@ export async function insertTransfer(row: {
   thumbnailData: string | null;
   status?: string;
 }): Promise<TransferRow> {
-  const pool = getPool();
-  const result = await pool.query<TransferRow>(
+  const rows: any = await getNeon().query(
     `insert into transfers (id, hub_id, sender_device_id, kind, file_name, mime_type, byte_size, thumbnail_data, status)
      values ($1, $2, $3, $4, $5, $6, $7, $8, $9) returning *`,
     [row.id, row.hubId, row.senderDeviceId, row.kind, row.fileName, row.mimeType, row.byteSize, row.thumbnailData, row.status ?? "uploading"],
   );
-  return result.rows[0];
+  return Array.isArray(rows) ? rows[0] : rows as TransferRow;
 }
 
 export async function markTransferDelivered(transferId: string): Promise<void> {
-  const pool = getPool();
-  await pool.query(`update transfers set status = 'delivered', delivered_at = now() where id = $1`, [transferId]);
+  await getNeon().query(`update transfers set status = 'delivered', delivered_at = now() where id = $1`, [transferId]);
 }
 
 export async function markTransferFailed(transferId: string): Promise<void> {
-  const pool = getPool();
-  await pool.query(`update transfers set status = 'failed' where id = $1`, [transferId]);
+  await getNeon().query(`update transfers set status = 'failed' where id = $1`, [transferId]);
 }
 
 export async function deleteTransfer(transferId: string): Promise<void> {
-  const pool = getPool();
-  await pool.query(`delete from transfers where id = $1`, [transferId]);
+  await getNeon().query(`delete from transfers where id = $1`, [transferId]);
 }
 
 export async function listTransfers(hubId: string): Promise<TransferRow[]> {
-  const pool = getPool();
-  const result = await pool.query<TransferRow>(`select * from transfers where hub_id = $1 order by created_at asc`, [hubId]);
-  return result.rows;
+  const rows: any = await getNeon().query(`select * from transfers where hub_id = $1 order by created_at asc`, [hubId]);
+  return Array.isArray(rows) ? rows : [rows as TransferRow];
 }
 
 /** Deletes hubs (and cascading devices/transfers) past their expiry. Returns codes removed. */
 export async function sweepExpiredHubs(): Promise<string[]> {
-  const pool = getPool();
-  const result = await pool.query<{ code: string }>(`delete from hubs where expires_at < now() returning code`);
-  return result.rows.map(row => row.code);
+  const rows = await getNeon().query(`delete from hubs where expires_at < now() returning code`);
+  return (rows as Array<{ code: string }>).map(row => row.code);
 }
 
 // ---- Permanent accounts (opt-in). Anonymous mode never calls any of these. ----
@@ -174,28 +153,30 @@ export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 
 export async function findUserByEmail(email: string): Promise<UserRow | null> {
   await ensureSchema();
-  const result = await getPool().query<UserRow>(`select * from users where lower(email) = lower($1)`, [email]);
-  return result.rows[0] ?? null;
+  const rows: any = await getNeon().query(`select * from users where lower(email) = lower($1)`, [email]);
+  const row = Array.isArray(rows) ? rows[0] : rows;
+  return (row as UserRow) ?? null;
 }
 
 export async function findUserByGoogleSub(sub: string): Promise<UserRow | null> {
   await ensureSchema();
-  const result = await getPool().query<UserRow>(`select * from users where google_sub = $1`, [sub]);
-  return result.rows[0] ?? null;
+  const rows: any = await getNeon().query(`select * from users where google_sub = $1`, [sub]);
+  const row = Array.isArray(rows) ? rows[0] : rows;
+  return (row as UserRow) ?? null;
 }
 
 export async function createUser(row: { id: string; email: string; googleSub?: string | null; passwordHash?: string | null; username?: string | null; avatar?: string | null }): Promise<UserRow> {
   await ensureSchema();
-  const result = await getPool().query<UserRow>(
+  const rows: any = await getNeon().query(
     `insert into users (id, email, google_sub, password_hash, username, avatar) values ($1, $2, $3, $4, $5, $6) returning *`,
     [row.id, row.email, row.googleSub ?? null, row.passwordHash ?? null, row.username ?? null, row.avatar ?? null],
   );
-  return result.rows[0];
+  return Array.isArray(rows) ? rows[0] : rows as UserRow;
 }
 
 export async function updateUserProfile(userId: string, patch: { username?: string; avatar?: string; hubX?: number; hubY?: number }): Promise<UserRow> {
   await ensureSchema();
-  const result = await getPool().query<UserRow>(
+  const rows: any = await getNeon().query(
     `update users set
        username = coalesce($2, username),
        avatar = coalesce($3, avatar),
@@ -204,31 +185,32 @@ export async function updateUserProfile(userId: string, patch: { username?: stri
      where id = $1 returning *`,
     [userId, patch.username ?? null, patch.avatar ?? null, patch.hubX ?? null, patch.hubY ?? null],
   );
-  return result.rows[0];
+  return Array.isArray(rows) ? rows[0] : rows as UserRow;
 }
 
 export async function createSession(token: string, userId: string): Promise<void> {
   await ensureSchema();
-  await getPool().query(`insert into user_sessions (token, user_id, expires_at) values ($1, $2, $3)`, [token, userId, new Date(Date.now() + SESSION_TTL_MS)]);
+  await getNeon().query(`insert into user_sessions (token, user_id, expires_at) values ($1, $2, $3)`, [token, userId, new Date(Date.now() + SESSION_TTL_MS)]);
 }
 
 export async function findSessionUser(token: string): Promise<UserRow | null> {
   await ensureSchema();
-  const result = await getPool().query<UserRow>(
+  const rows: any = await getNeon().query(
     `select u.* from user_sessions s join users u on u.id = s.user_id where s.token = $1 and s.expires_at > now()`,
     [token],
   );
-  return result.rows[0] ?? null;
+  const row = Array.isArray(rows) ? rows[0] : rows;
+  return (row as UserRow) ?? null;
 }
 
 export async function deleteSession(token: string): Promise<void> {
   await ensureSchema();
-  await getPool().query(`delete from user_sessions where token = $1`, [token]);
+  await getNeon().query(`delete from user_sessions where token = $1`, [token]);
 }
 
 export async function touchUserDevice(userId: string, label: string): Promise<void> {
   await ensureSchema();
-  await getPool().query(
+  await getNeon().query(
     `insert into user_devices (id, user_id, label) values (gen_random_uuid(), $1, $2)
      on conflict (user_id, label) do update set last_seen_at = now()`,
     [userId, label],
@@ -237,13 +219,16 @@ export async function touchUserDevice(userId: string, label: string): Promise<vo
 
 export async function listUserDevices(userId: string): Promise<{ id: string; label: string; first_seen_at: string; last_seen_at: string }[]> {
   await ensureSchema();
-  const result = await getPool().query(`select id, label, first_seen_at, last_seen_at from user_devices where user_id = $1 order by last_seen_at desc`, [userId]);
-  return result.rows;
+  const rows: any = await getNeon().query(
+    `select id, label, first_seen_at, last_seen_at from user_devices where user_id = $1 order by last_seen_at desc`,
+    [userId],
+  );
+  return Array.isArray(rows) ? rows : [];
 }
 
 export async function recordUserTransfer(row: { id: string; userId: string; kind: string; fileName: string | null; mimeType: string | null; byteSize: number | null; direction: string }): Promise<void> {
   await ensureSchema();
-  await getPool().query(
+  await getNeon().query(
     `insert into user_transfers (id, user_id, kind, file_name, mime_type, byte_size, direction) values ($1, $2, $3, $4, $5, $6, $7) on conflict (id) do nothing`,
     [row.id, row.userId, row.kind, row.fileName, row.mimeType, row.byteSize, row.direction],
   );
@@ -251,6 +236,9 @@ export async function recordUserTransfer(row: { id: string; userId: string; kind
 
 export async function listUserTransfers(userId: string, limit = 50): Promise<Record<string, unknown>[]> {
   await ensureSchema();
-  const result = await getPool().query(`select * from user_transfers where user_id = $1 order by created_at desc limit $2`, [userId, limit]);
-  return result.rows;
+  const rows: any = await getNeon().query(
+    `select * from user_transfers where user_id = $1 order by created_at desc limit $2`,
+    [userId, limit],
+  );
+  return Array.isArray(rows) ? rows : [];
 }

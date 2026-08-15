@@ -198,10 +198,10 @@ export class HubDurableObject implements DurableObject {
       console.error("WebSocket error:", error);
     });
     
-    return new Response(null, {
-      status: 101,
-      webSocket: client,
-    });
+    // Accept the WebSocket connection
+    server.accept();
+    
+    return new Response(null, { status: 101 });
   }
 
   // ---- Message Handlers (preserving server.js logic) ----
@@ -433,7 +433,7 @@ export class HubDurableObject implements DurableObject {
     let { x, y } = hub;
     let step = 0;
     
-    while (others.some(other => Math.hypot(other.x - x, other.y - y) < 160) && step < 40) {
+    while (others.some(other => Math.hypot((other.x ?? 0) - x, (other.y ?? 0) - y) < 160) && step < 40) {
       step += 1;
       x = hub.x + Math.cos(step * 2.4) * 170 * Math.sqrt(step);
       y = hub.y + Math.sin(step * 2.4) * 110 * Math.sqrt(step);
@@ -494,7 +494,7 @@ export class HubDurableObject implements DurableObject {
     for (const [deviceId, info] of connections.entries()) {
       if (excludeDeviceId && deviceId === excludeDeviceId) continue;
       if (info.socket.readyState === WebSocket.OPEN) {
-        info.socket.send(buffer, { binary: true });
+        info.socket.send(buffer);
       }
     }
   }

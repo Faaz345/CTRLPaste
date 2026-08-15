@@ -5,11 +5,11 @@ const nextConfig = {
   reactStrictMode: true,
   outputFileTracingRoot: path.resolve(process.cwd()),
   transpilePackages: ["three"],
-  // Enable Cloudflare Workers output via OpenNext
-  output: "export",
+  // OpenNext Cloudflare handles the build output - no need for "export"
   experimental: {
     // Required for OpenNext Cloudflare adapter
     serverComponentsExternalPackages: ["ws", "pg"],
+    serverExternalPackages: ["ws", "pg"],
   },
 };
 

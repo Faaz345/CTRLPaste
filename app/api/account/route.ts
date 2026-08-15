@@ -8,7 +8,7 @@ import {
   findSessionUser,
   findUserByEmail,
   findUserByGoogleSub,
-  getPool,
+  getNeon,
   listUserDevices,
   listUserTransfers,
   touchUserDevice,
@@ -154,7 +154,7 @@ export async function POST(request: NextRequest) {
         user = await findUserByEmail(info.email);
         if (user) {
           // Same email signed up with password earlier — link the Google identity.
-          await getPool().query(`update users set google_sub = $2 where id = $1`, [user.id, info.sub]);
+          await getNeon().query(`update users set google_sub = $2 where id = $1`, [user.id, info.sub]);
         } else {
           user = await createUser({
             id: randomUUID(),
