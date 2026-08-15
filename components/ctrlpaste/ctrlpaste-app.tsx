@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, MotionConfig, motion } from "framer-motion";
 import QRCode from "qrcode";
-import { Clipboard, CloudUpload, FolderUp, Grid3X3, Heart, HeartHandshake, House, Keyboard, MoreHorizontal, QrCode, Send, Sparkles, Volume2, VolumeX } from "lucide-react";
+import { Clipboard, CloudUpload, FolderUp, Grid3X3, Heart, HeartHandshake, House, Keyboard, MoreHorizontal, QrCode, Send, Volume2, VolumeX, Zap } from "lucide-react";
 import { CtrlPasteLogo, CtrlPasteMark } from "@/components/ctrlpaste/logo";
 import { WorldButton } from "@/components/ctrlpaste/world-button";
 import { WorldCanvas, ZoomCompass, type OwnHub } from "@/components/ctrlpaste/world-canvas";
@@ -11,7 +11,8 @@ import { RadialMenu, resolveRadialContext, type RadialAction } from "@/component
 import { HubPanel } from "@/components/ctrlpaste/hub-panel";
 import { TransferFlights } from "@/components/ctrlpaste/transfer-flights";
 import { HubConnections } from "@/components/ctrlpaste/hub-connections";
-import { HUB_PROXIMITY_RADIUS, WORLD_HEIGHT, WORLD_WIDTH, cameraCenteredOn, clampCamera, distance, screenToWorld, zoomAt, type Camera, type WorldPoint } from "@/lib/world";
+import { HUB_PROXIMITY_RADIUS, WORLD_HEIGHT, WORLD_WIDTH, cameraCenteredOn, clampCamera, distance, zoomAt, type Camera, type WorldPoint } from "@/lib/world";
+import { HUB_FRAME_ZOOM } from "@/lib/world3d";
 import { useWorldPresence, groupToken } from "@/lib/world-presence";
 import { cn } from "@/lib/utils";
 import { createHubRequest, fetchHubRequest } from "@/lib/hub-client";
@@ -126,10 +127,10 @@ function HubQRCode({ value, size = 132 }: { value: string | null; size?: number 
     return () => { cancelled = true; };
   }, [value, size]);
   if (!value) {
-    return <div className="grid animate-pulse place-items-center rounded-lg bg-[#EDE9FF]" style={{ width: size, height: size }} aria-hidden="true" />;
+    return <div className="grid animate-pulse place-items-center rounded-lg bg-[#EDE9FF] dark:bg-[#241f3a]" style={{ width: size, height: size }} aria-hidden="true" />;
   }
   if (!dataUrl) {
-    return <div className="grid animate-pulse place-items-center rounded-lg bg-[#EDE9FF]" style={{ width: size, height: size }} aria-hidden="true" />;
+    return <div className="grid animate-pulse place-items-center rounded-lg bg-[#EDE9FF] dark:bg-[#241f3a]" style={{ width: size, height: size }} aria-hidden="true" />;
   }
   // eslint-disable-next-line @next/next/no-img-element
   return <img src={dataUrl} alt="QR code to join this hub" width={size} height={size} className="rounded-lg" />;
@@ -139,8 +140,8 @@ function QRBadge({ code }: { code: string | null }) {
   const joinUrl = code && typeof window !== "undefined" ? `${window.location.origin}/?hub=${encodeURIComponent(code)}` : null;
   return (
     <motion.div initial={{ opacity: 0, scale: 0.5, y: 14 }} animate={{ opacity: 1, scale: 1, y: 0 }} transition={{ duration: 0.42, ease: [0.22, 0.8, 0.2, 1], delay: 0.05 }} className="glass-panel absolute rounded-2xl p-2 shadow-sm">
-      <div className="rounded-lg bg-white p-1.5"><HubQRCode value={joinUrl} size={104} /></div>
-      <p className="mt-1 text-center text-[9px] font-semibold text-[#514779]">{code ?? "Connecting…"}</p>
+      <div className="rounded-lg bg-white dark:bg-[#1a1e28] p-1.5"><HubQRCode value={joinUrl} size={104} /></div>
+      <p className="mt-1 text-center text-[9px] font-semibold text-[#514779] dark:text-[#a49dc4]">{code ?? "Connecting…"}</p>
     </motion.div>
   );
 }
@@ -181,6 +182,40 @@ export function CtrlPasteApp() {
   const [joinError, setJoinError] = useState<string | null>(null);
   const [joining, setJoining] = useState(false);
   const [hubPanelOpen, setHubPanelOpen] = useState(false);
+  // Weak-device guard: strip GPU-heavy effects (backdrop blur, glow particles,
+  // blend-mode aurora, parallax) so low-end phones/laptops don't jank or crash.
+  // Heuristic only — coarse pointer OR few cores OR little RAM. Runs once client-side.
+  const [lowPower, setLowPower] = useState(false);
+  useEffect(() => {
+    const nav = navigator as Navigator & { deviceMemory?: number };
+    const fewCores = (nav.hardwareConcurrency ?? 8) <= 4;
+    const lowRam = (nav.deviceMemory ?? 8) <= 4;
+    const coarse = window.matchMedia?.("(pointer: coarse)").matches ?? false;
+    if (fewCores || lowRam || coarse) setLowPower(true);
+  }, []);
+  // 3D world map: off by default (heavier GPU load). Force-off on low-power
+  // devices so they can't enable something that would lag/crash them.
+  const [world3d, setWorld3d] = useState(false);
+  // Day/night mood for the 3D diorama (moonlight, warm windows, lighthouse beam).
+  const [night, setNight] = useState(false);
+  // Bumped to ask the WebGL camera for a one-shot re-frame (Center / locate hub).
+  // The 3D orbit controls otherwise fully own the view angle and never snap back.
+  const [centerSignal, setCenterSignal] = useState(0);
+  const toggle3d = useCallback(() => {
+    if (lowPower) {
+      setToast("3D map is off on low-power devices to keep things smooth.");
+      window.setTimeout(() => setToast(null), 3200);
+      return;
+    }
+    setWorld3d(prev => {
+      const next = !prev;
+      if (next) {
+        setToast("3D world on — heavier on the GPU, may lag on low-end devices.");
+        window.setTimeout(() => setToast(null), 3600);
+      }
+      return next;
+    });
+  }, [lowPower]);
   const ceremonyTimers = useRef<number[]>([]);
   const deepLinkHandled = useRef(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -207,6 +242,21 @@ export function CtrlPasteApp() {
     try { window.localStorage.setItem("ctrlpaste:onboarded", "1"); } catch { /* storage unavailable */ }
     setFirstVisit(false);
   }, []);
+
+  // ── Dev Mode (local development ONLY, never production) ──────────────────────
+  // Enable with ?dev in the URL while NODE_ENV !== "production". Auto-creates a
+  // demo identity and marks onboarding done so automated tests / local dev drop
+  // straight into the world, skipping the welcome + introduce-yourself dialogs.
+  // Guarded by the build-time env check so it is dead code in a production build.
+  const devMode =
+    process.env.NODE_ENV !== "production" &&
+    typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).has("dev");
+  useEffect(() => {
+    if (!devMode || !identityReady || identity) return;
+    saveIdentity({ username: `Dev-${Math.floor(Math.random() * 1000)}`, avatar: "🦊" });
+    markOnboarded();
+  }, [devMode, identityReady, identity, saveIdentity, markOnboarded]);
 
   // Opt-in permanent account. Signed out = pure anonymous mode (the default).
   const account = useAccount();
@@ -394,7 +444,15 @@ export function CtrlPasteApp() {
   }, [viewportSize]);
 
   const goToOwnHub = useCallback(() => {
-    if (ownHubPosition) goToWorldPoint(ownHubPosition);
+    if (ownHubPosition) goToWorldPoint(ownHubPosition, HUB_FRAME_ZOOM);
+    setCenterSignal(s => s + 1); // explicit re-frame request for the 3D camera
+  }, [goToWorldPoint, ownHubPosition]);
+
+  // Explicit "Center Camera": frame the hub if the user has one, else the island
+  // home point. Always bumps centerSignal so 3D re-frames on demand (and only then).
+  const centerCamera = useCallback(() => {
+    goToWorldPoint(ownHubPosition ?? HOME_POINT, HUB_FRAME_ZOOM);
+    setCenterSignal(s => s + 1);
   }, [goToWorldPoint, ownHubPosition]);
 
   const handleZoom = useCallback((factor: number) => {
@@ -583,14 +641,13 @@ export function CtrlPasteApp() {
   );
 
   const handleOpenRadialMenu = useCallback(
-    (payload: { screen: { x: number; y: number }; clientX: number; clientY: number }) => {
-      // `screen` is canvas-relative (used to resolve the world point); `clientX/Y` are
-      // window coordinates (used to place the fixed-position menu right under the cursor).
-      const world = screenToWorld(payload.screen, camera);
-      setMenu({ screen: { x: payload.clientX, y: payload.clientY }, world });
+    (payload: { screen: { x: number; y: number }; clientX: number; clientY: number; world: WorldPoint }) => {
+      // `world` is resolved by the canvas so it stays correct whether the plane is
+      // flat or tilted (3D mode); `clientX/Y` place the fixed menu under the cursor.
+      setMenu({ screen: { x: payload.clientX, y: payload.clientY }, world: payload.world });
       if (soundOn) playChord([440, 587.33, 880]);
     },
-    [camera, soundOn],
+    [soundOn],
   );
 
   const handleAnonymousHubClick = useCallback(
@@ -613,7 +670,7 @@ export function CtrlPasteApp() {
 
   return (
     <MotionConfig reducedMotion="user">
-    <div className="world-shell relative lg:flex lg:h-dvh lg:flex-col">
+    <div className={cn("world-shell relative lg:flex lg:h-dvh lg:flex-col", lowPower && "low-power", night && "dark")}>
       <input
         ref={fileInputRef}
         type="file"
@@ -635,8 +692,8 @@ export function CtrlPasteApp() {
               title="Change identity"
               className="group glass-panel glass-sheen hover-lift focus-ring flex items-center gap-2 rounded-full py-1.5 pr-3 pl-1.5"
             >
-              <span className="grid size-8 place-items-center rounded-full bg-white/70 text-lg transition-transform duration-200 group-hover:scale-110">{identity.avatar}</span>
-              <span className="max-w-[9rem] truncate text-sm font-semibold text-[#30255D]">{identity.username}</span>
+              <span className="grid size-8 place-items-center rounded-full bg-white/70 dark:bg-[#1a1e28]/70 text-lg transition-transform duration-200 group-hover:scale-110">{identity.avatar}</span>
+              <span className="max-w-[9rem] truncate text-sm font-semibold text-[#30255D] dark:text-[#e8e3ff]">{identity.username}</span>
             </button>
           )}
         </div>
@@ -644,23 +701,23 @@ export function CtrlPasteApp() {
           <div className="flex items-center gap-3">
             <span className="pulse-dot size-3 rounded-full bg-[#22C55E] shadow-[0_0_0_4px_rgba(34,197,94,.13)]" />
             <div>
-              <p className="text-sm font-semibold text-[#1A1E28]">Live transfer world</p>
-              <p className="text-xs text-[#6B7280]">Private sharing, no accounts</p>
+              <p className="text-sm font-semibold text-[#1A1E28] dark:text-[#f2f4f8]">Live transfer world</p>
+              <p className="text-xs text-[#6B7280] dark:text-[#9ca3af]">Private sharing, no accounts</p>
             </div>
             <span
               title="CTRLPaste is actively improving. Your feedback helps shape future releases."
-              className="glass-sheen ml-1 inline-flex cursor-default items-center gap-1 rounded-full border border-[#DCD2FF] bg-white/60 px-2.5 py-1 text-xs font-bold text-[#5B3DE0] shadow-[0_4px_12px_rgba(124,92,255,.12)]"
+              className="glass-sheen ml-1 inline-flex cursor-default items-center gap-1 rounded-full border border-[#DCD2FF] dark:border-[#2a2447] bg-white/60 dark:bg-[#1a1e28]/60 px-2.5 py-1 text-xs font-bold text-[#5B3DE0] dark:text-[#a794ff] shadow-[0_4px_12px_rgba(124,92,255,.12)]"
             >
               🧪 Public Beta
             </span>
           </div>
-          <div className="h-8 w-px bg-[#E5E7EB]" />
-          <p className="text-sm text-[#514779]"><strong className="text-lg text-[#1A1E28]">{liveHubCount}</strong> {liveHubCount === 1 ? "hub" : "hubs"} online</p>
+          <div className="h-8 w-px bg-[#E5E7EB] dark:bg-[#2a2f3a]" />
+          <p className="text-sm text-[#514779] dark:text-[#a49dc4]"><strong className="text-lg text-[#1A1E28] dark:text-[#f2f4f8]">{liveHubCount}</strong> {liveHubCount === 1 ? "hub" : "hubs"} online</p>
           <button
             type="button"
             onClick={() => setDrawer("support")}
             title="Support CTRLPaste"
-            className="hover-lift focus-ring group inline-flex items-center gap-1.5 rounded-full border border-[#F3C6E4] bg-[linear-gradient(135deg,#FFF0FA,#F5EEFF)] px-3 py-1.5 text-xs font-bold text-[#C2379B] transition-colors"
+            className="hover-lift focus-ring group inline-flex items-center gap-1.5 rounded-full border border-[#F3C6E4] dark:border-[#4a2f45] bg-[linear-gradient(135deg,#FFF0FA,#F5EEFF)] dark:bg-[linear-gradient(135deg,#2d1f2c,#241f3a)] px-3 py-1.5 text-xs font-bold text-[#C2379B] dark:text-[#f08fce] transition-colors"
           >
             <Heart className="size-3.5 fill-[#FF61D6] text-[#FF61D6] transition-transform duration-200 group-hover:scale-110" />
             Support
@@ -679,7 +736,7 @@ export function CtrlPasteApp() {
                   });
                 }}
                 title={`Signed in as ${account.account.email} — click to sign out`}
-                className="glass-panel hover-lift focus-ring hidden items-center gap-1.5 rounded-full px-3 py-2 text-xs font-semibold text-[#30255D] sm:flex"
+                className="glass-panel hover-lift focus-ring hidden items-center gap-1.5 rounded-full px-3 py-2 text-xs font-semibold text-[#30255D] dark:text-[#e8e3ff] sm:flex"
               >
                 <CloudUpload className="size-4 text-[#22C55E]" />
                 <span className="max-w-[8rem] truncate">{account.account.email}</span>
@@ -689,7 +746,7 @@ export function CtrlPasteApp() {
                 type="button"
                 onClick={() => setAccountModalOpen(true)}
                 title="Optional: save your name, hub and history"
-                className="glass-panel hover-lift focus-ring hidden items-center gap-1.5 rounded-full px-3 py-2 text-xs font-semibold text-[#5B3DE0] sm:flex"
+                className="glass-panel hover-lift focus-ring hidden items-center gap-1.5 rounded-full px-3 py-2 text-xs font-semibold text-[#5B3DE0] dark:text-[#a794ff] sm:flex"
               >
                 <CloudUpload className="size-4" />Save my world
               </button>
@@ -709,9 +766,9 @@ export function CtrlPasteApp() {
       <main className="relative z-10 grid gap-5 px-4 pb-5 sm:px-6 lg:min-h-0 lg:flex-1 lg:grid-cols-[260px_minmax(0,1fr)_270px] lg:grid-rows-[minmax(0,1fr)] lg:px-8">
         <aside className="hidden space-y-4 lg:block lg:min-h-0 lg:overflow-y-auto">
           <div className="glass-panel glass-sheen rounded-[26px] p-5">
-            <div className="flex items-center gap-2 text-xs font-bold tracking-wide text-[#5B3DE0]"><Sparkles className="size-4" />QUICK START</div>
-            <h1 className="mt-5 text-[22px] leading-7 font-bold tracking-[-.035em] text-[#1A1E28]">Your private transfer world.</h1>
-            <p className="mt-3 text-sm leading-6 text-[#645980]">Create a temporary hub, then share files, images, and clipboard text instantly.</p>
+            <div className="flex items-center gap-2 text-xs font-bold tracking-wide text-[#5B3DE0] dark:text-[#a794ff]"><Zap className="size-4" />QUICK START</div>
+            <h1 className="mt-5 text-[22px] leading-7 font-bold tracking-[-.035em] text-[#1A1E28] dark:text-[#f2f4f8]">Your private transfer world.</h1>
+            <p className="mt-3 text-sm leading-6 text-[#645980] dark:text-[#b3abcf]">Create a temporary hub, then share files, images, and clipboard text instantly.</p>
             <motion.div animate={{ rotate: [0, -2, 2, 0], y: [0, -3, 0] }} transition={{ duration: 4, repeat: Infinity }} className="my-4 flex justify-center">
               <CtrlPasteMark size={116} />
             </motion.div>
@@ -719,7 +776,7 @@ export function CtrlPasteApp() {
               <House className="size-4" />
               {hasHub ? "Open your hub" : "Set up hub here"}
             </WorldButton>
-            <button type="button" onClick={() => setDrawer("code")} className="focus-ring mt-3 w-full text-xs font-medium text-[#625884] hover:text-[#5B3DE0]">or join an existing hub</button>
+            <button type="button" onClick={() => setDrawer("code")} className="focus-ring mt-3 w-full text-xs font-medium text-[#625884] dark:text-[#b3abcf] hover:text-[#5B3DE0] dark:hover:text-[#a794ff]">or join an existing hub</button>
           </div>
           <nav className="glass-panel rounded-[26px] p-3" aria-label="World shortcuts">
             {[
@@ -730,16 +787,16 @@ export function CtrlPasteApp() {
             ].map(item => {
               const Icon = item.icon;
               return (
-                <button key={item.label} type="button" onClick={() => handleAction(item.action as RadialAction)} className="group focus-ring flex h-11 w-full items-center gap-3 rounded-xl px-3 text-left text-sm font-medium text-[#30255D] transition-colors hover:bg-white/65">
-                  <Icon className="size-4 text-[#7C5CFF] transition-transform duration-200 group-hover:translate-x-0.5 group-hover:scale-110" />
+                <button key={item.label} type="button" onClick={() => handleAction(item.action as RadialAction)} className="group focus-ring flex h-11 w-full items-center gap-3 rounded-xl px-3 text-left text-sm font-medium text-[#30255D] dark:text-[#e8e3ff] transition-colors hover:bg-white/65 dark:hover:bg-[#1a1e28]/65">
+                  <Icon className="size-4 text-[#7C5CFF] dark:text-[#b9a5ff] transition-transform duration-200 group-hover:translate-x-0.5 group-hover:scale-110" />
                   {item.label}
                 </button>
               );
             })}
           </nav>
           <button type="button" onClick={() => setDrawer("support")} title="Support to unlock higher limits" className="glass-panel hover-lift focus-ring flex w-full items-center justify-between gap-2 rounded-2xl px-3.5 py-2.5 text-left">
-            <span className="text-xs leading-4 text-[#645980]">Beta limit <span className="font-semibold text-[#5B3DE0]">{Math.round(MAX_TRANSFER_BYTES / (1024 * 1024 * 1024))} GB</span>/file</span>
-            <span className="inline-flex items-center gap-1 text-xs font-bold text-[#C2379B]"><Heart className="size-3.5" />Support</span>
+            <span className="text-xs leading-4 text-[#645980] dark:text-[#b3abcf]">Beta limit <span className="font-semibold text-[#5B3DE0] dark:text-[#a794ff]">{Math.round(MAX_TRANSFER_BYTES / (1024 * 1024 * 1024))} GB</span>/file</span>
+            <span className="inline-flex items-center gap-1 text-xs font-bold text-[#C2379B] dark:text-[#f08fce]"><Heart className="size-3.5" />Support</span>
           </button>
         </aside>
 
@@ -748,6 +805,10 @@ export function CtrlPasteApp() {
             camera={camera}
             onCameraChange={setCamera}
             viewportRef={worldViewportRef}
+            tilt3d={false}
+            webgl={world3d && !lowPower}
+            night={night}
+            centerSignal={centerSignal}
             ownHub={ownHubForCanvas}
             peerHubs={peerHubs}
             onOpenRadialMenu={handleOpenRadialMenu}
@@ -762,6 +823,17 @@ export function CtrlPasteApp() {
             }}
             onOwnHubMove={isCreating ? undefined : setOwnHubPosition}
             onDropFiles={handleCanvasDrop}
+            overlays3d={{
+              ownPoint: presenceHub?.position ?? null,
+              ownGroup,
+              peers: peerHubs,
+              transfers: connection.transfers,
+              ownDeviceId: connection.deviceId,
+              ownHubPosition,
+              sameHubPeers,
+              ceremonyStage,
+              hubCode: connection.hub?.code ?? null,
+            }}
             extraChildren={
               <>
                 <HubConnections ownPoint={presenceHub?.position ?? null} ownGroup={ownGroup} peers={peerHubs} />
@@ -781,16 +853,16 @@ export function CtrlPasteApp() {
           />
           <div className="pointer-events-none absolute inset-4 z-20 flex items-end justify-end">
             <div className="pointer-events-auto">
-              <ZoomCompass camera={camera} onZoom={handleZoom} onHome={goToOwnHub} />
+              <ZoomCompass camera={camera} onZoom={handleZoom} onHome={centerCamera} is3d={world3d} on3dToggle={lowPower ? undefined : toggle3d} night={night} onNightToggle={() => setNight(n => !n)} />
             </div>
           </div>
         </div>
 
         <aside className="hidden space-y-4 lg:block">
           <div className="glass-panel glass-sheen rounded-[26px] p-5">
-            <div className="flex items-center gap-2 text-xs font-bold tracking-wide text-[#5B3DE0]"><House className="size-4" />YOUR HUB</div>
-            <h2 className="mt-3 text-center text-base font-bold text-[#1A1E28]">{hasHub ? "Your hub is live" : "No hub yet"}</h2>
-            <p className="mt-1 text-center text-xs leading-5 text-[#645980]">
+            <div className="flex items-center gap-2 text-xs font-bold tracking-wide text-[#5B3DE0] dark:text-[#a794ff]"><House className="size-4" />YOUR HUB</div>
+            <h2 className="mt-3 text-center text-base font-bold text-[#1A1E28] dark:text-[#f2f4f8]">{hasHub ? "Your hub is live" : "No hub yet"}</h2>
+            <p className="mt-1 text-center text-xs leading-5 text-[#645980] dark:text-[#b3abcf]">
               {connection.status === "connecting" ? <span className="shimmer-text font-semibold">Connecting to the realtime hub\u2026</span> : hasHub ? "Scan or share the code to invite a device." : "Create a private place to start sharing."}
             </p>
             {hasHub ? (
@@ -798,8 +870,8 @@ export function CtrlPasteApp() {
                 <Send className="size-4" />See your hub
               </WorldButton>
             ) : (
-              <p className="mt-4 rounded-2xl bg-white/45 px-3 py-2.5 text-center text-xs leading-5 text-[#645980]">
-                Use <span className="font-semibold text-[#5B3DE0]">Set up hub here</span> on the left, or right-click the world to create one.
+              <p className="mt-4 rounded-2xl bg-white/45 dark:bg-[#1a1e28]/45 px-3 py-2.5 text-center text-xs leading-5 text-[#645980] dark:text-[#b3abcf]">
+                Use <span className="font-semibold text-[#5B3DE0] dark:text-[#a794ff]">Set up hub here</span> on the left, or right-click the world to create one.
               </p>
             )}
             {hasHub && (
@@ -809,41 +881,41 @@ export function CtrlPasteApp() {
             )}
           </div>
           <div className="glass-panel rounded-[26px] p-5">
-            <p className="text-xs font-bold tracking-wide text-[#5B3DE0]">HOW IT WORKS</p>
+            <p className="text-xs font-bold tracking-wide text-[#5B3DE0] dark:text-[#a794ff]">HOW IT WORKS</p>
             <ol className="mt-4 space-y-3">
               {["Create or join a hub", "Share a code or scan QR", "Exchange privately"].map((step, index) => (
-                <li key={step} className="flex gap-3 text-xs leading-5 text-[#514779]">
-                  <span className="grid size-6 shrink-0 place-items-center rounded-full bg-[#EDE9FF] font-bold text-[#5B3DE0]">{index + 1}</span>
+                <li key={step} className="flex gap-3 text-xs leading-5 text-[#514779] dark:text-[#a49dc4]">
+                  <span className="grid size-6 shrink-0 place-items-center rounded-full bg-[#EDE9FF] dark:bg-[#241f3a] font-bold text-[#5B3DE0] dark:text-[#a794ff]">{index + 1}</span>
                   {step}
                 </li>
               ))}
             </ol>
           </div>
           <div className="glass-panel rounded-[26px] p-5">
-            <p className="text-xs font-bold tracking-wide text-[#5B3DE0]">WORLD RIGHT NOW</p>
+            <p className="text-xs font-bold tracking-wide text-[#5B3DE0] dark:text-[#a794ff]">WORLD RIGHT NOW</p>
             <div className="mt-3 space-y-3">
-              {liveHubCount === 0 && <p className="text-xs leading-5 text-[#645980]">The world is quiet — create a hub to light it up.</p>}
+              {liveHubCount === 0 && <p className="text-xs leading-5 text-[#645980] dark:text-[#b3abcf]">The world is quiet — create a hub to light it up.</p>}
               {presenceHub && (
-                <div className="flex items-center gap-2 text-xs text-[#514779]">
+                <div className="flex items-center gap-2 text-xs text-[#514779] dark:text-[#a49dc4]">
                   <span className="size-2 rounded-full bg-[#7DFF9E]" />
                   {identity?.username ?? "You"} (you) is online
                 </div>
               )}
               {peerHubs.slice(0, 6).map(hub => (
-                <div key={hub.id} className="flex items-center gap-2 text-xs text-[#514779]">
+                <div key={hub.id} className="flex items-center gap-2 text-xs text-[#514779] dark:text-[#a49dc4]">
                   <span className="size-2 rounded-full bg-[#35E0FF]" />
                   {hub.avatar} {hub.name} is online
                 </div>
               ))}
-              {peerHubs.length > 6 && <p className="text-xs text-[#645980]">+{peerHubs.length - 6} more hubs online</p>}
+              {peerHubs.length > 6 && <p className="text-xs text-[#645980] dark:text-[#b3abcf]">+{peerHubs.length - 6} more hubs online</p>}
             </div>
           </div>
         </aside>
       </main>
 
       <footer className="relative z-10 flex flex-wrap items-center justify-center gap-x-2 gap-y-0.5 px-4 pb-[76px] text-center sm:px-6 lg:px-8 lg:pb-3">
-        <p className="text-xs font-medium text-[#6B7280]">🧪 CTRLPaste Public Beta — Help us improve by reporting bugs and sharing feedback.</p>
-        <button type="button" onClick={() => setDrawer("support")} className="focus-ring inline-flex items-center gap-1 rounded-full text-xs font-bold text-[#C2379B] hover:text-[#FF61D6]">
+        <p className="text-xs font-medium text-[#6B7280] dark:text-[#9ca3af]">🧪 CTRLPaste Public Beta — Help us improve by reporting bugs and sharing feedback.</p>
+        <button type="button" onClick={() => setDrawer("support")} className="focus-ring inline-flex items-center gap-1 rounded-full text-xs font-bold text-[#C2379B] dark:text-[#f08fce] hover:text-[#FF61D6]">
           <Heart className="size-3 fill-[#FF61D6] text-[#FF61D6]" />Support
         </button>
       </footer>
@@ -865,35 +937,35 @@ export function CtrlPasteApp() {
       <AnimatePresence>
         {menu && <RadialMenu position={menu.screen} context={radialContext} onClose={() => setMenu(null)} onAction={handleAction} />}
         {toast && (
-          <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 12 }} transition={{ duration: 0.2 }} className="glass-panel fixed top-24 left-1/2 z-[70] flex -translate-x-1/2 items-center gap-2 rounded-full px-4 py-2 text-sm font-semibold text-[#30255D] shadow-sm">
-            <Sparkles className="size-4 text-[#7C5CFF]" />
+          <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 12 }} transition={{ duration: 0.2 }} className="glass-panel fixed top-24 left-1/2 z-[70] flex -translate-x-1/2 items-center gap-2 rounded-full px-4 py-2 text-sm font-semibold text-[#30255D] dark:text-[#e8e3ff] shadow-sm">
+            <Zap className="size-4 text-[#7C5CFF] dark:text-[#b9a5ff]" />
             {toast}
           </motion.div>
         )}
         {drawer && (
           <div className="fixed inset-0 z-[60] grid place-items-center bg-[#211848]/20 p-4 backdrop-blur-sm">
             <motion.div initial={{ opacity: 0, y: 12, scale: 0.96 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 8, scale: 0.96 }} className="glass-panel w-full max-w-sm rounded-[28px] p-6 text-center">
-              <button type="button" onClick={() => setDrawer(null)} className="focus-ring float-right grid size-9 place-items-center rounded-xl text-[#625884] hover:bg-white/70">
+              <button type="button" onClick={() => setDrawer(null)} className="focus-ring float-right grid size-9 place-items-center rounded-xl text-[#625884] dark:text-[#b3abcf] hover:bg-white/70 dark:hover:bg-[#1a1e28]/70">
                 ×<span className="sr-only">Close</span>
               </button>
               {drawer === "qr" ? (
                 <>
-                  <QrCode className="mx-auto size-9 text-[#7C5CFF]" />
-                  <h2 className="mt-4 text-xl font-bold text-[#1A1E28]">Scan to join</h2>
+                  <QrCode className="mx-auto size-9 text-[#7C5CFF] dark:text-[#b9a5ff]" />
+                  <h2 className="mt-4 text-xl font-bold text-[#1A1E28] dark:text-[#f2f4f8]">Scan to join</h2>
                   <div className="mx-auto mt-5 grid w-44 place-items-center rounded-2xl bg-white p-4 shadow-xs">
                     <HubQRCode value={connection.hub?.code ? `${window.location.origin}/?hub=${encodeURIComponent(connection.hub.code)}` : null} size={144} />
                   </div>
-                  <p className="mt-4 text-lg font-bold tracking-[.14em] text-[#30255D]">{connection.hub?.code ?? "—"}</p>
-                  <p className="mt-2 text-sm text-[#645980]">A temporary code keeps this sharing session private.</p>
+                  <p className="mt-4 text-lg font-bold tracking-[.14em] text-[#30255D] dark:text-[#e8e3ff]">{connection.hub?.code ?? "—"}</p>
+                  <p className="mt-2 text-sm text-[#645980] dark:text-[#b3abcf]">A temporary code keeps this sharing session private.</p>
                 </>
               ) : drawer === "support" ? (
                 <>
-                  <div className="mx-auto grid size-12 place-items-center rounded-2xl bg-[linear-gradient(135deg,#FFF0FA,#F5EEFF)]">
+                  <div className="mx-auto grid size-12 place-items-center rounded-2xl bg-[linear-gradient(135deg,#FFF0FA,#F5EEFF)] dark:bg-[linear-gradient(135deg,#2a1f2e,#1f1a30)]">
                     <Heart className="size-6 fill-[#FF61D6] text-[#FF61D6]" />
                   </div>
-                  <h2 className="mt-4 text-xl font-bold text-[#1A1E28]">Support CTRLPaste</h2>
-                  <p className="mt-2 text-sm font-semibold text-[#5B3DE0]">Built by one developer. Free forever. No ads. No subscriptions.</p>
-                  <p className="mt-3 text-left text-sm leading-6 text-[#645980]">
+                  <h2 className="mt-4 text-xl font-bold text-[#1A1E28] dark:text-[#f2f4f8]">Support CTRLPaste</h2>
+                  <p className="mt-2 text-sm font-semibold text-[#5B3DE0] dark:text-[#a794ff]">Built by one developer. Free forever. No ads. No subscriptions.</p>
+                  <p className="mt-3 text-left text-sm leading-6 text-[#645980] dark:text-[#b3abcf]">
                     CTRLPaste is built and maintained by a single independent developer. If it has saved you time or made sharing files easier, consider supporting future development. Your support helps pay for server hosting, new features, AI development, infrastructure, and keeping CTRLPaste free for everyone. Every contribution helps ❤️.
                   </p>
                   <div className="mt-5 space-y-2.5">
@@ -909,7 +981,7 @@ export function CtrlPasteApp() {
                       href="https://ko-fi.com/s/c64efd4457"
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="focus-ring inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-[16px] border border-white/80 bg-white/68 px-4 text-sm font-semibold text-[#30255D] shadow-[0_7px_16px_rgba(74,56,130,.12)] transition-[transform,box-shadow,background-color] duration-200 hover:bg-white"
+                      className="focus-ring inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-[16px] border border-white/80 dark:border-white/10 bg-white/68 dark:bg-[#1a1e28]/68 px-4 text-sm font-semibold text-[#30255D] dark:text-[#e8e3ff] shadow-[0_7px_16px_rgba(74,56,130,.12)] transition-[transform,box-shadow,background-color] duration-200 hover:bg-white dark:hover:bg-[#1a1e28]"
                     >
                       🌍 Support Internationally
                     </a>
@@ -922,16 +994,16 @@ export function CtrlPasteApp() {
                     beginJoinFlow(joinCode);
                   }}
                 >
-                  <Keyboard className="mx-auto size-9 text-[#7C5CFF]" />
-                  <h2 className="mt-4 text-xl font-bold text-[#1A1E28]">Enter a hub code</h2>
-                  <p className="mt-2 text-sm text-[#645980]">Ask the hub owner for their temporary code.</p>
+                  <Keyboard className="mx-auto size-9 text-[#7C5CFF] dark:text-[#b9a5ff]" />
+                  <h2 className="mt-4 text-xl font-bold text-[#1A1E28] dark:text-[#f2f4f8]">Enter a hub code</h2>
+                  <p className="mt-2 text-sm text-[#645980] dark:text-[#b3abcf]">Ask the hub owner for their temporary code.</p>
                   <input
                     autoFocus
                     aria-label="Hub code"
                     placeholder="K3F9-7QRT"
                     value={joinCode}
                     onChange={event => setJoinCode(event.target.value)}
-                    className="focus-ring mt-5 h-12 w-full rounded-[14px] border border-[#DCD6FF] bg-white/75 px-4 text-center text-sm font-semibold tracking-[.16em] text-[#30255D] outline-none placeholder:tracking-normal placeholder:text-[#A7A0C6]"
+                    className="focus-ring mt-5 h-12 w-full rounded-[14px] border border-[#DCD6FF] dark:border-[#37325a] bg-white/75 dark:bg-[#1a1e28]/75 px-4 text-center text-sm font-semibold tracking-[.16em] text-[#30255D] dark:text-[#e8e3ff] outline-none placeholder:tracking-normal placeholder:text-[#A7A0C6] dark:placeholder:text-[#8b83ab]"
                   />
                   {joinError && <p className="mt-2 text-xs font-medium text-[#EF4444]">{joinError}</p>}
                   <WorldButton className="mt-3 w-full" onClick={() => beginJoinFlow(joinCode)}>

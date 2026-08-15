@@ -7,12 +7,13 @@ import {
   FolderUp,
   HeartHandshake,
   House,
+  Info,
   Keyboard,
   LogOut,
   MapPin,
+  Move,
   QrCode,
   ScanLine,
-  Sparkles,
   UserPlus,
   X,
 } from "lucide-react";
@@ -55,14 +56,14 @@ const PETAL_SETS: Record<RadialContext, Petal[]> = {
     { label: "Join with Code", icon: Keyboard, tone: "#FFD166" },
     { label: "Scan QR", icon: ScanLine, tone: "#35E0FF" },
     { label: "Explore the World", icon: MapPin, tone: "#7DFF9E" },
-    { label: "What is this?", icon: Sparkles, tone: "#FF61D6" },
+    { label: "What is this?", icon: Info, tone: "#FF61D6" },
   ],
   "has-hub-elsewhere": [
     { label: "Go to My Hub", icon: House, tone: "#7C5CFF" },
     { label: "Send Clipboard", icon: Clipboard, tone: "#FF61D6" },
     { label: "Send Files", icon: FolderUp, tone: "#7DFF9E" },
     { label: "Join Another Hub", icon: HeartHandshake, tone: "#35E0FF" },
-    { label: "Move My Hub Here", icon: Sparkles, tone: "#FFD166" },
+    { label: "Move My Hub Here", icon: Move, tone: "#FFD166" },
   ],
   "near-own-hub": [
     { label: "Open Hub", icon: House, tone: "#7C5CFF" },
@@ -139,10 +140,10 @@ export function RadialMenu({
         animate={{ scale: 1, opacity: 1 }}
         exit={{ scale: 0.55, opacity: 0 }}
         transition={{ type: "spring", stiffness: 520, damping: 30 }}
-        className="pointer-events-auto absolute grid size-[258px] place-items-center rounded-full border border-white/80 bg-white/35 shadow-[0_18px_55px_rgba(88,62,185,.25)] backdrop-blur-xl outline-none"
+        className="pointer-events-auto absolute grid size-[258px] place-items-center rounded-full border border-white/80 dark:border-white/10 bg-white/35 dark:bg-[#1a1e28]/35 shadow-[0_18px_55px_rgba(88,62,185,.25)] backdrop-blur-xl outline-none"
         style={{ left: center.x - 129, top: center.y - 129 }}
       >
-        <span className="grid size-[72px] place-items-center rounded-full border border-white/80 bg-white/85 text-center text-[10px] leading-3 font-semibold text-[#514779] shadow-sm">
+        <span className="grid size-[72px] place-items-center rounded-full border border-white/80 dark:border-white/10 bg-white/85 dark:bg-[#1a1e28]/85 text-center text-[10px] leading-3 font-semibold text-[#514779] dark:text-[#a49dc4] shadow-sm">
           {petals[selected].label}
         </span>
         {petals.map((petal, index) => {
@@ -165,7 +166,7 @@ export function RadialMenu({
               transition={{ type: "spring", stiffness: 480, damping: 24, delay: index * 0.035 }}
               whileTap={{ scale: 0.9 }}
               className={cn(
-                "focus-ring absolute grid size-[54px] place-items-center rounded-[18px] border border-white/90 bg-white/85 shadow-[0_6px_15px_rgba(76,54,145,.15)]",
+                "focus-ring absolute grid size-[54px] place-items-center rounded-[18px] border border-white/90 dark:border-white/10 bg-white/85 dark:bg-[#1a1e28]/85 shadow-[0_6px_15px_rgba(76,54,145,.15)]",
                 isSelected && "ring-2 ring-white/90",
               )}
               style={{

@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { ArrowLeft, House, QrCode, Send, Sparkles } from "lucide-react";
+import { ArrowLeft, House, QrCode, Send, Zap } from "lucide-react";
 import { AVATARS, useNameRegistry, type Identity } from "@/lib/identity";
 import { CtrlPasteMark } from "@/components/ctrlpaste/logo";
 import { WorldButton } from "@/components/ctrlpaste/world-button";
@@ -99,15 +99,15 @@ export function OnboardingModal({
               <motion.div animate={{ rotate: [0, -2, 2, 0], y: [0, -4, 0] }} transition={{ duration: 4, repeat: Infinity }} className="flex justify-center">
                 <CtrlPasteMark size={104} />
               </motion.div>
-              <div className="mt-5 flex items-center justify-center gap-1.5 text-xs font-bold tracking-wide text-[#5B3DE0]">
-                <Sparkles className="size-4" />WELCOME TO CTRLPASTE
+              <div className="mt-5 flex items-center justify-center gap-1.5 text-xs font-bold tracking-wide text-[#5B3DE0] dark:text-[#a794ff]">
+                <Zap className="size-4" />WELCOME TO CTRLPASTE
               </div>
-              <h2 className="mt-2 text-2xl font-bold tracking-[-.03em] text-[#1A1E28]">Move files between your devices, instantly.</h2>
-              <p className="mt-2 text-sm leading-6 text-[#645980]">A tiny private world for sending files, images and clipboard text — no accounts, nothing left behind.</p>
+              <h2 className="mt-2 text-2xl font-bold tracking-[-.03em] text-[#1A1E28] dark:text-[#f2f4f8]">Move files between your devices, instantly.</h2>
+              <p className="mt-2 text-sm leading-6 text-[#645980] dark:text-[#b3abcf]">A tiny private world for sending files, images and clipboard text — no accounts, nothing left behind.</p>
               <WorldButton className="mt-6 w-full" onClick={() => setStep("identity")}>
-                <Sparkles className="size-4" />Get started
+                <Zap className="size-4" />Get started
               </WorldButton>
-              <button type="button" onClick={() => { setSkipTour(true); setStep("identity"); }} className="focus-ring mt-3 w-full text-xs font-medium text-[#625884] hover:text-[#5B3DE0]">
+              <button type="button" onClick={() => { setSkipTour(true); setStep("identity"); }} className="focus-ring mt-3 w-full text-xs font-medium text-[#625884] dark:text-[#b3abcf] hover:text-[#5B3DE0] dark:hover:text-[#a794ff]">
                 Skip intro
               </button>
             </motion.div>
@@ -116,16 +116,16 @@ export function OnboardingModal({
           {step === "identity" && (
             <motion.div key="identity" {...swap}>
               <motion.div animate={{ rotate: [0, -3, 3, 0], y: [0, -4, 0] }} transition={{ duration: 4, repeat: Infinity }} className="flex justify-center">
-                <div className="grid size-[92px] place-items-center rounded-full bg-white/70 text-5xl shadow-sm">{avatar}</div>
+                <div className="grid size-[92px] place-items-center rounded-full bg-white/70 dark:bg-[#1a1e28]/70 text-5xl shadow-sm">{avatar}</div>
               </motion.div>
-              <div className="mt-4 flex items-center justify-center gap-1.5 text-xs font-bold tracking-wide text-[#5B3DE0]">
-                <Sparkles className="size-4" />INTRODUCE YOURSELF
+              <div className="mt-4 flex items-center justify-center gap-1.5 text-xs font-bold tracking-wide text-[#5B3DE0] dark:text-[#a794ff]">
+                <Zap className="size-4" />INTRODUCE YOURSELF
               </div>
-              <h2 className="mt-2 text-2xl font-bold tracking-[-.03em] text-[#1A1E28]">{trimmed ? `Hi, ${trimmed} 👋` : "Who's joining the world?"}</h2>
-              <p className="mt-2 text-sm leading-6 text-[#645980]">Pick a name and a face. Nothing is stored — it all vanishes when you leave, unless you choose to save it.</p>
+              <h2 className="mt-2 text-2xl font-bold tracking-[-.03em] text-[#1A1E28] dark:text-[#f2f4f8]">{trimmed ? `Hi, ${trimmed} 👋` : "Who's joining the world?"}</h2>
+              <p className="mt-2 text-sm leading-6 text-[#645980] dark:text-[#b3abcf]">Pick a name and a face. Nothing is stored — it all vanishes when you leave, unless you choose to save it.</p>
 
               <label className="mt-5 block text-left">
-                <span className="mb-1.5 block text-xs font-semibold text-[#30255D]">Username</span>
+                <span className="mb-1.5 block text-xs font-semibold text-[#30255D] dark:text-[#e8e3ff]">Username</span>
                 <input
                   autoFocus
                   value={username}
@@ -133,13 +133,13 @@ export function OnboardingModal({
                   onChange={event => { setUsername(event.target.value); checkName(event.target.value); }}
                   onKeyDown={event => { if (event.key === "Enter" && canEnter) commitIdentity(); }}
                   placeholder="e.g. PixelFox"
-                  className={`focus-ring h-12 w-full rounded-[14px] border bg-white/75 px-4 text-sm font-semibold text-[#30255D] outline-none placeholder:font-normal placeholder:text-[#A7A0C6] ${nameTaken ? "border-[#E4849F]" : "border-[#DCD6FF]"}`}
+                  className={`focus-ring h-12 w-full rounded-[14px] border bg-white/75 dark:bg-[#1a1e28]/75 px-4 text-sm font-semibold text-[#30255D] dark:text-[#e8e3ff] outline-none placeholder:font-normal placeholder:text-[#A7A0C6] dark:placeholder:text-[#8b83ab] ${nameTaken ? "border-[#E4849F] dark:border-[#7a4a5e]" : "border-[#DCD6FF] dark:border-[#37325a]"}`}
                 />
-                {nameTaken && <span className="mt-1.5 block text-xs font-semibold text-[#B4457E]">“{trimmed}” is already in use right now — pick another name.</span>}
+                {nameTaken && <span className="mt-1.5 block text-xs font-semibold text-[#B4457E] dark:text-[#d98cbe]">"{trimmed}" is already in use right now — pick another name.</span>}
               </label>
 
               <div className="mt-5 text-left">
-                <span className="mb-2 block text-xs font-semibold text-[#30255D]">Choose an avatar</span>
+                <span className="mb-2 block text-xs font-semibold text-[#30255D] dark:text-[#e8e3ff]">Choose an avatar</span>
                 <div className="grid grid-cols-6 gap-2">
                   {AVATARS.map(option => (
                     <button
@@ -148,7 +148,7 @@ export function OnboardingModal({
                       onClick={() => setAvatar(option)}
                       aria-pressed={avatar === option}
                       aria-label={`Avatar ${option}`}
-                      className={`focus-ring grid aspect-square place-items-center rounded-2xl text-2xl transition-all hover:scale-105 ${avatar === option ? "bg-white shadow-sm ring-2 ring-[#7C5CFF]" : "bg-white/50"}`}
+                      className={`focus-ring grid aspect-square place-items-center rounded-2xl text-2xl transition-all hover:scale-105 ${avatar === option ? "bg-white dark:bg-[#1a1e28] shadow-sm ring-2 ring-[#7C5CFF]" : "bg-white/50 dark:bg-[#1a1e28]/50"}`}
                     >
                       {option}
                     </button>
@@ -159,35 +159,35 @@ export function OnboardingModal({
               <WorldButton className="mt-6 w-full" disabled={!canEnter} onClick={commitIdentity}>
                 <CtrlPasteMark size={22} />{editing ? "Save identity" : "Continue"}
               </WorldButton>
-              {onCancel && <button type="button" onClick={onCancel} className="focus-ring mt-3 w-full text-xs font-medium text-[#625884] hover:text-[#5B3DE0]">Cancel</button>}
-              {onReset && <button type="button" onClick={onReset} className="focus-ring mt-2 w-full text-xs font-medium text-[#B4457E] hover:text-[#8A2E5F]">Reset identity &amp; start over</button>}
+              {onCancel && <button type="button" onClick={onCancel} className="focus-ring mt-3 w-full text-xs font-medium text-[#625884] dark:text-[#b3abcf] hover:text-[#5B3DE0] dark:hover:text-[#a794ff]">Cancel</button>}
+              {onReset && <button type="button" onClick={onReset} className="focus-ring mt-2 w-full text-xs font-medium text-[#B4457E] dark:text-[#d98cbe] hover:text-[#8A2E5F]">Reset identity &amp; start over</button>}
             </motion.div>
           )}
 
           {step === "choose" && (
             <motion.div key="choose" {...swap}>
-              <div className="flex items-center justify-center gap-1.5 text-xs font-bold tracking-wide text-[#5B3DE0]">
-                <Sparkles className="size-4" />HOW DO YOU WANT TO CONTINUE?
+              <div className="flex items-center justify-center gap-1.5 text-xs font-bold tracking-wide text-[#5B3DE0] dark:text-[#a794ff]">
+                <Zap className="size-4" />HOW DO YOU WANT TO CONTINUE?
               </div>
-              <h2 className="mt-2 text-2xl font-bold tracking-[-.03em] text-[#1A1E28]">Nice to meet you, {trimmed} 👋</h2>
-              <p className="mt-2 text-sm leading-6 text-[#645980]">Stay anonymous, or link a Google account so your name, hub and history come back next time.</p>
+              <h2 className="mt-2 text-2xl font-bold tracking-[-.03em] text-[#1A1E28] dark:text-[#f2f4f8]">Nice to meet you, {trimmed} 👋</h2>
+              <p className="mt-2 text-sm leading-6 text-[#645980] dark:text-[#b3abcf]">Stay anonymous, or link a Google account so your name, hub and history come back next time.</p>
 
               <WorldButton className="mt-6 w-full" onClick={continueTemporarily}>
                 <CtrlPasteMark size={22} />Continue temporarily
               </WorldButton>
-              <p className="mt-1.5 text-xs text-[#8B80AE]">Recommended — nothing is saved, everything is private.</p>
+              <p className="mt-1.5 text-xs text-[#8B80AE] dark:text-[#8b83ab]">Recommended — nothing is saved, everything is private.</p>
 
               {onGoogleChoice && (
                 <button
                   type="button"
                   onClick={() => onGoogleChoice(identity)}
-                  className="focus-ring mt-4 flex h-12 w-full items-center justify-center gap-2.5 rounded-[14px] border border-[#DCD6FF] bg-white/85 text-sm font-semibold text-[#30255D] transition-colors hover:bg-white"
+                  className="focus-ring mt-4 flex h-12 w-full items-center justify-center gap-2.5 rounded-[14px] border border-[#DCD6FF] dark:border-[#37325a] bg-white/85 dark:bg-[#1a1e28]/85 text-sm font-semibold text-[#30255D] dark:text-[#e8e3ff] transition-colors hover:bg-white dark:hover:bg-[#1a1e28]"
                 >
                   <GoogleGlyph />Continue with Google
                 </button>
               )}
 
-              <button type="button" onClick={() => setStep("identity")} className="focus-ring mt-4 inline-flex items-center gap-1 text-xs font-medium text-[#625884] hover:text-[#5B3DE0]">
+              <button type="button" onClick={() => setStep("identity")} className="focus-ring mt-4 inline-flex items-center gap-1 text-xs font-medium text-[#625884] dark:text-[#b3abcf] hover:text-[#5B3DE0] dark:hover:text-[#a794ff]">
                 <ArrowLeft className="size-3.5" />Back
               </button>
             </motion.div>
@@ -195,29 +195,29 @@ export function OnboardingModal({
 
           {step === "tutorial" && (
             <motion.div key="tutorial" {...swap}>
-              <div className="flex items-center justify-center gap-1.5 text-xs font-bold tracking-wide text-[#5B3DE0]">
-                <Sparkles className="size-4" />QUICK TOUR
+              <div className="flex items-center justify-center gap-1.5 text-xs font-bold tracking-wide text-[#5B3DE0] dark:text-[#a794ff]">
+                <Zap className="size-4" />QUICK TOUR
               </div>
               <AnimatePresence mode="wait">
                 <motion.div key={slide} {...swap} className="mt-4">
-                  <motion.div animate={{ y: [0, -6, 0] }} transition={{ duration: 2.4, repeat: Infinity }} className="mx-auto grid size-[92px] place-items-center rounded-full bg-white/70 text-[#5B3DE0] shadow-sm">
+                  <motion.div animate={{ y: [0, -6, 0] }} transition={{ duration: 2.4, repeat: Infinity }} className="mx-auto grid size-[92px] place-items-center rounded-full bg-white/70 dark:bg-[#1a1e28]/70 text-[#5B3DE0] dark:text-[#a794ff] shadow-sm">
                     <Tip className="size-10" />
                   </motion.div>
-                  <h2 className="mt-4 text-2xl font-bold tracking-[-.03em] text-[#1A1E28]">{TUTORIAL[slide].title}</h2>
-                  <p className="mt-2 text-sm leading-6 text-[#645980]">{TUTORIAL[slide].body}</p>
+                  <h2 className="mt-4 text-2xl font-bold tracking-[-.03em] text-[#1A1E28] dark:text-[#f2f4f8]">{TUTORIAL[slide].title}</h2>
+                  <p className="mt-2 text-sm leading-6 text-[#645980] dark:text-[#b3abcf]">{TUTORIAL[slide].body}</p>
                 </motion.div>
               </AnimatePresence>
 
               <div className="mt-5 flex items-center justify-center gap-2">
                 {TUTORIAL.map((_, index) => (
-                  <button key={index} type="button" aria-label={`Go to tip ${index + 1}`} onClick={() => setSlide(index)} className={`h-2 rounded-full transition-all ${index === slide ? "w-6 bg-[#7C5CFF]" : "w-2 bg-[#DCD6FF]"}`} />
+                  <button key={index} type="button" aria-label={`Go to tip ${index + 1}`} onClick={() => setSlide(index)} className={`h-2 rounded-full transition-all ${index === slide ? "w-6 bg-[#7C5CFF]" : "w-2 bg-[#DCD6FF] dark:bg-[#37325a]"}`} />
                 ))}
               </div>
 
               <WorldButton className="mt-6 w-full" onClick={advanceTutorial}>
-                {slide < TUTORIAL.length - 1 ? <>Next<Sparkles className="size-4" /></> : <><CtrlPasteMark size={22} />Enter the world</>}
+                {slide < TUTORIAL.length - 1 ? <>Next<Zap className="size-4" /></> : <><CtrlPasteMark size={22} />Enter the world</>}
               </WorldButton>
-              <button type="button" onClick={() => onComplete(identity)} className="focus-ring mt-3 w-full text-xs font-medium text-[#625884] hover:text-[#5B3DE0]">Skip tour</button>
+              <button type="button" onClick={() => onComplete(identity)} className="focus-ring mt-3 w-full text-xs font-medium text-[#625884] dark:text-[#b3abcf] hover:text-[#5B3DE0] dark:hover:text-[#a794ff]">Skip tour</button>
             </motion.div>
           )}
         </AnimatePresence>

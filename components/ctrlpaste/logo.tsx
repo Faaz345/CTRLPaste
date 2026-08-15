@@ -31,7 +31,7 @@ export function CtrlPasteLogo({ compact = false, className }: { compact?: boolea
   return (
     <div role="img" aria-label="CTRLPaste" className={cn("mascot-trigger flex items-center gap-2.5", className)}>
       <CtrlPasteMark size={compact ? 38 : 50} className="mascot-react" />
-      {!compact && <div aria-hidden="true"><p className="text-[28px] leading-7 font-bold tracking-[-0.06em] text-[#0F1115]"><span>CTRL</span><span className="text-[#7C5CFF]">Paste</span></p><p className="mt-1 text-[12px] leading-4 font-medium text-[#6B7280]">Ctrl + V across devices.</p></div>}
+      {!compact && <div aria-hidden="true"><p className="text-[28px] leading-7 font-bold tracking-[-0.06em] text-[#0F1115] dark:text-[#f2f4f8]"><span>CTRL</span><span className="text-[#7C5CFF] dark:text-[#a794ff]">Paste</span></p><p className="mt-1 text-[12px] leading-4 font-medium text-[#6B7280] dark:text-[#9ca3af]">Ctrl + V across devices.</p></div>}
     </div>
   );
 }
