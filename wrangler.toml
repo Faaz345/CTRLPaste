@@ -10,10 +10,10 @@ name = "HUB_DO"
 class_name = "HubDurableObject"
 script_name = "ctrlpaste"
 
-# Migrations for Durable Objects
+# Migrations for Durable Objects (SQLite-backed for Workers Free)
 [[migrations]]
 tag = "v1"
-new_classes = ["HubDurableObject"]
+new_sqlite_classes = ["HubDurableObject"]
 
 # Environment variables (set in Cloudflare Dashboard or via wrangler secret)
 # DATABASE_URL will be set as a secret
